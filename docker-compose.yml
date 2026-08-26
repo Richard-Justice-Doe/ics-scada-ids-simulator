@@ -1,0 +1,127 @@
+# ICS/SCADA Intrusion Detection Lab — Docker Compose
+#
+# Isolated educational network. Do not connect these services to real
+# industrial control systems or production networks.
+#
+# ---------------------------------------------------------------------------
+# IP addressing scheme (bridge network ics-lab)
+# ---------------------------------------------------------------------------
+#   Subnet / CIDR : 172.28.0.0/24
+#   Gateway       : 172.28.0.1     (Docker bridge gateway)
+#   plc           : 172.28.0.10    Modbus/TCP server, port 502
+#   hmi           : 172.28.0.20    authorized Modbus client
+#   attacker      : 172.28.0.30    OPTIONAL, compose profile "attack"
+#                                  (never started with a plain `up`)
+#
+#   monitor       : network TAP / SPAN sidecar
+#                   uses network_mode: "service:plc" so it shares the PLC
+#                   network namespace and can see all Modbus frames to/from
+#                   172.28.0.10 — the same placement as a switch SPAN port
+#                   on the PLC segment. Dashboard port 8080 is published on
+#                   the plc service because the sidecar shares that stack.
+#
+# Traffic path (normal):
+#   HMI 172.28.0.20  --Modbus/TCP-->  PLC 172.28.0.10:502
+#   monitor sniffs PLC eth0 (shared netns)
+#
+# ---------------------------------------------------------------------------
+
+services:
+  plc:
+    build:
+      context: .
+      dockerfile: plc/Dockerfile
+    container_name: ics-plc
+    hostname: plc
+    networks:
+      ics-lab:
+        ipv4_address: 172.28.0.10
+    ports:
+      - "502:502"
+      - "8080:8080"
+    volumes:
+      - ./logs/plc:/var/log/ics
+      - ./shared/ics_config.py:/app/ics_config.py:ro
+      - ./plc/plc_server.py:/app/plc_server.py:ro
+    environment:
+      PYTHONUNBUFFERED: "1"
+    restart: unless-stopped
+
+  hmi:
+    build:
+      context: .
+      dockerfile: hmi/Dockerfile
+    container_name: ics-hmi
+    hostname: hmi
+    depends_on:
+      plc:
+        condition: service_started
+    networks:
+      ics-lab:
+        ipv4_address: 172.28.0.20
+    volumes:
+      - ./logs/hmi:/var/log/ics
+      - ./shared/ics_config.py:/app/ics_config.py:ro
+      - ./hmi/hmi_client.py:/app/hmi_client.py:ro
+    environment:
+      PYTHONUNBUFFERED: "1"
+      PLC_HOST: "172.28.0.10"
+    restart: unless-stopped
+
+  monitor:
+    build:
+      context: .
+      dockerfile: monitor/Dockerfile
+    container_name: ics-monitor
+    # hostname cannot be set when network_mode is service:plc
+    depends_on:
+      plc:
+        condition: service_started
+    # SPAN/TAP equivalent: sniff all frames on the PLC interface.
+    network_mode: "service:plc"
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    volumes:
+      - ./logs/monitor:/var/log/ics
+      - ./shared/ics_config.py:/app/ics_config.py:ro
+      - ./monitor/detector.py:/app/detector.py:ro
+      - ./monitor/report_generator.py:/app/report_generator.py:ro
+      - ./monitor/app.py:/app/app.py:ro
+      - ./monitor/start.sh:/app/start.sh:ro
+    environment:
+      PYTHONUNBUFFERED: "1"
+      ENABLE_DASHBOARD: "1"
+    command: ["/bin/sh", "/app/start.sh"]
+    restart: unless-stopped
+
+  # Opt-in only. Start with:
+  #   docker compose --profile attack run --rm attacker python -u attacker.py --mode inject
+  attacker:
+    build:
+      context: .
+      dockerfile: attacker/Dockerfile
+    hostname: attacker
+    profiles: ["attack"]
+    depends_on:
+      plc:
+        condition: service_started
+    networks:
+      ics-lab:
+        ipv4_address: 172.28.0.30
+    volumes:
+      - ./logs/attacker:/var/log/ics
+      - ./shared/ics_config.py:/app/ics_config.py:ro
+      - ./attacker/attacker.py:/app/attacker.py:ro
+    environment:
+      PYTHONUNBUFFERED: "1"
+      PLC_HOST: "172.28.0.10"
+
+networks:
+  ics-lab:
+    name: ics-lab
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24
+          gateway: 172.28.0.1
