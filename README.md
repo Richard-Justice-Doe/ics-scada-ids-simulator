@@ -185,3 +185,7 @@ logs/   (runtime; gitignored)
 ```bash
 docker compose down
 ```
+
+## Contributors
+
+- [Richard Justice Doe](https://github.com/Richard-Justice-Doe) — author
