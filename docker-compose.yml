@@ -12,6 +12,7 @@
 #   hmi           : 172.28.0.20    authorized Modbus client
 #   attacker      : 172.28.0.30    OPTIONAL, compose profile "attack"
 #                                  (never started with a plain `up`)
+#   canary        : 172.28.0.40    honeypot on an unused IP; any touch = CRITICAL
 #
 #   monitor       : network TAP / SPAN sidecar
 #                   uses network_mode: "service:plc" so it shares the PLC
@@ -36,9 +37,10 @@ services:
     networks:
       ics-lab:
         ipv4_address: 172.28.0.10
+    # Published on localhost only: the lab dashboard runs without a login.
     ports:
-      - "502:502"
-      - "8080:8080"
+      - "127.0.0.1:502:502"
+      - "127.0.0.1:8080:8080"
     volumes:
       - ./logs/plc:/var/log/ics
       - ./shared/ics_config.py:/app/ics_config.py:ro
@@ -84,15 +86,38 @@ services:
       - NET_RAW
     volumes:
       - ./logs/monitor:/var/log/ics
-      - ./shared/ics_config.py:/app/ics_config.py:ro
-      - ./monitor/detector.py:/app/detector.py:ro
-      - ./monitor/report_generator.py:/app/report_generator.py:ro
-      - ./monitor/app.py:/app/app.py:ro
-      - ./monitor/start.sh:/app/start.sh:ro
+      - canary-logs:/var/log/ics-canary:ro
+      - ./monitor:/app:ro
+      - ./shared:/opt/shared:ro
     environment:
       PYTHONUNBUFFERED: "1"
       ENABLE_DASHBOARD: "1"
+      # Lab only: the dashboard port is bound to 127.0.0.1 above. Real
+      # deployments must set DASHBOARD_USER / DASHBOARD_PASSWORD_HASH instead.
+      DASHBOARD_ALLOW_NO_AUTH: "1"
+      DASHBOARD_ALERT_FILES: /var/log/ics/alerts.jsonl /var/log/ics-canary/alerts.jsonl
+      # Baseline: learn the HMI's normal traffic for 60 s, then enforce.
+      DETECTOR_MODE: learn
+      DETECTOR_LEARN_SECONDS: "60"
     command: ["/bin/sh", "/app/start.sh"]
+    restart: unless-stopped
+
+  # Honeypot canary on an otherwise unused lab IP.
+  canary:
+    build:
+      context: .
+      dockerfile: honeypot/Dockerfile
+    container_name: ics-canary
+    hostname: canary
+    networks:
+      ics-lab:
+        ipv4_address: 172.28.0.40
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: "0"
+    volumes:
+      - canary-logs:/var/log/ics
+    environment:
+      PYTHONUNBUFFERED: "1"
     restart: unless-stopped
 
   # Opt-in only. Start with:
@@ -116,6 +141,9 @@ services:
     environment:
       PYTHONUNBUFFERED: "1"
       PLC_HOST: "172.28.0.10"
+
+volumes:
+  canary-logs:
 
 networks:
   ics-lab:

@@ -44,7 +44,7 @@ def render_markdown(alerts: list[dict], log_path: str) -> str:
             "No alerts recorded.\n"
         )
 
-    times = [a.get("timestamp", "") for a in alerts if a.get("timestamp")]
+    times = sorted(a.get("timestamp", "") for a in alerts if a.get("timestamp")) or ["?"]
     types = Counter(a.get("alert_type", "UNKNOWN") for a in alerts)
     severities = Counter(a.get("severity", "UNKNOWN") for a in alerts)
     sources = sorted({a.get("source_ip", "?") for a in alerts})
@@ -101,7 +101,7 @@ def render_console(alerts: list[dict]) -> str:
     if not alerts:
         return "ICS Lab Incident Summary: no alerts recorded."
     types = Counter(a.get("alert_type", "UNKNOWN") for a in alerts)
-    times = [a.get("timestamp", "") for a in alerts if a.get("timestamp")]
+    times = sorted(a.get("timestamp", "") for a in alerts if a.get("timestamp")) or ["?"]
     assets = sorted({a.get("asset", "?") for a in alerts})
     sources = sorted({a.get("source_ip", "?") for a in alerts})
     rows = [

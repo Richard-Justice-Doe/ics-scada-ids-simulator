@@ -1,0 +1,157 @@
+"""
+ICS assessment scanner: authorized vulnerability assessment entry point.
+
+    python -m scanner.scan --scope 10.20.30.0/24 --i-am-authorized --ticket CHG-1234
+
+Three hard gates run before any packet is sent:
+  1. --i-am-authorized (or ICS_SCAN_AUTHORIZED=1): you assert authorization.
+  2. --scope CIDR[,CIDR...] (or ICS_SCAN_SCOPE): the only networks touched.
+  3. --ticket ID (or ICS_SCAN_TICKET): the change/authorization record this
+     scan runs under. It is written to the audit log and the report.
+There is no default scope and no default target.
+
+Safe by default for OT: TCP connect scans, modest concurrency, read-only
+Modbus probes. The scanner never issues Modbus writes to a live device.
+"""
+from __future__ import annotations
+
+import argparse
+import getpass
+import json
+import logging
+import os
+import sys
+import time
+from collections import Counter
+from pathlib import Path
+
+from scanner import cve_feed
+from scanner.assess import assess
+from scanner.discover import DEFAULT_PORTS, discover
+from scanner.findings import render_console, render_markdown, utc_now, write_jsonl
+from scanner.inventory import InventoryError, load_inventory
+from shared.scope import ScopeError, resolve_scope
+
+LOG_FORMAT = "%(asctime)s [%(levelname)s] %(message)s"
+
+BANNER = """\
+================================================================
+  ICS ASSESSMENT SCANNER - AUTHORIZED USE ONLY
+  Run only against networks you own or are authorized to test.
+  Active ICS scanning can disrupt fragile equipment - scope tightly.
+================================================================"""
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        prog="scanner.scan",
+        description="Authorized ICS asset discovery and weakness assessment.",
+        epilog="AUTHORIZED USE ONLY. No default scope; --scope, --i-am-authorized and --ticket are required.",
+    )
+    p.add_argument("--scope", help="CIDR(s)/host(s), comma or space separated (or ICS_SCAN_SCOPE).")
+    p.add_argument("--i-am-authorized", action="store_true",
+                   help="Assert you are authorized to assess the scope (or ICS_SCAN_AUTHORIZED=1).")
+    p.add_argument("--ticket", default=os.environ.get("ICS_SCAN_TICKET"),
+                   help="Change / authorization record ID (or ICS_SCAN_TICKET). Required.")
+    p.add_argument("--operator", default=None, help="Who is running the scan (default: OS user).")
+    p.add_argument("--allow-large-scope", action="store_true",
+                   help="Permit a scope wider than /16 (guards against typos).")
+    p.add_argument("--ports", help=f"Comma-separated ports (default: {sorted(DEFAULT_PORTS)}).")
+    p.add_argument("--timeout", type=float, default=1.5, help="Per-connection timeout (s).")
+    p.add_argument("--workers", type=int, default=16, help="Max concurrent connections.")
+    p.add_argument("--host-delay", type=float, default=0.0,
+                   help="Delay between hosts (s); raise it for sensitive OT.")
+    p.add_argument("--no-modbus-probe", action="store_true",
+                   help="Skip read-only Modbus interrogation (port scan only).")
+    p.add_argument("--inventory", help="site.toml with [[assets]] (names, CPEs, unknown-asset detection).")
+    p.add_argument("--cve-cache", help="Offline CVE cache from `python -m scanner.cve_feed update`.")
+    p.add_argument("--jsonl", default="logs/scanner/findings.jsonl")
+    p.add_argument("--markdown", default="logs/scanner/assessment.md")
+    p.add_argument("--audit-log", default="logs/scanner/audit.jsonl")
+    p.add_argument("-v", "--verbose", action="store_true")
+    return p.parse_args(argv)
+
+
+def _audit(path: str, event: dict) -> None:
+    out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with out.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps({"timestamp": utc_now(), **event}) + "\n")
+
+
+def _operator(explicit: str | None) -> str:
+    if explicit:
+        return explicit
+    try:
+        return getpass.getuser()
+    except Exception:  # noqa: BLE001 - getuser can fail in minimal containers
+        return "unknown"
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO, format=LOG_FORMAT)
+    print(BANNER, flush=True)
+
+    try:
+        scope = resolve_scope(args.scope, authorized=args.i_am_authorized,
+                              allow_large=args.allow_large_scope)
+    except ScopeError as exc:
+        logging.error("%s", exc)
+        return 2
+    if not (args.ticket and args.ticket.strip()):
+        logging.error("Refusing to run: --ticket is required (change / authorization record ID).")
+        return 2
+
+    ports = None
+    if args.ports:
+        try:
+            ports = [int(x) for x in args.ports.replace(",", " ").split()]
+        except ValueError:
+            logging.error("Invalid --ports value: %r", args.ports)
+            return 2
+        if not ports or any(not 0 < p < 65536 for p in ports):
+            logging.error("Ports must be 1-65535")
+            return 2
+
+    try:
+        inventory = load_inventory(args.inventory) if args.inventory else None
+        cache = cve_feed.load_cache(args.cve_cache) if args.cve_cache else None
+    except (OSError, ValueError, InventoryError) as exc:
+        logging.error("Cannot load inputs: %s", exc)
+        return 2
+    if cache:
+        logging.info("CVE cache %s: %d CVEs, %d KEV entries (generated %s)", args.cve_cache,
+                     len(cache.get("cves", [])), len(cache.get("kev", {})), cache.get("generated"))
+
+    operator = _operator(args.operator)
+    meta = {"ticket": args.ticket.strip(), "operator": operator}
+    logging.info("Authorized scope: %s (%d addresses) | ticket %s | operator %s",
+                 scope, scope.size(), meta["ticket"], operator)
+    _audit(args.audit_log, {"event": "scan_start", **meta, "scope": str(scope),
+                            "ports": ports or sorted(DEFAULT_PORTS),
+                            "modbus_probe": not args.no_modbus_probe})
+    started = time.monotonic()
+
+    hosts = discover(scope, ports=ports, timeout=args.timeout, workers=args.workers,
+                     host_delay=args.host_delay, probe_modbus_devices=not args.no_modbus_probe)
+    logging.info("Discovery complete: %d responsive host(s)", len(hosts))
+
+    findings = assess(hosts, cve_cache=cache, inventory=inventory)
+    print(render_console(findings, str(scope), meta))
+
+    write_jsonl(findings, args.jsonl)
+    md = Path(args.markdown)
+    md.parent.mkdir(parents=True, exist_ok=True)
+    md.write_text(render_markdown(findings, str(scope), meta), encoding="utf-8")
+
+    _audit(args.audit_log, {"event": "scan_end", **meta, "scope": str(scope),
+                            "hosts": len(hosts), "findings": len(findings),
+                            "by_severity": dict(Counter(f.severity for f in findings)),
+                            "duration_s": round(time.monotonic() - started, 1)})
+    logging.info("Wrote %s, %s and audit entry in %s", args.jsonl, args.markdown, args.audit_log)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,77 @@
+# Site configuration for a real deployment.
+# Copy to /etc/ics/site.toml on the sensor and point ICS_SITE_CONFIG at it.
+# Secrets (webhook URL) go in the environment (ICS_WEBHOOK_URL), not here.
+
+[site]
+name = "Plant A - Substation 3"
+
+[network]
+# Capture NIC connected to the switch SPAN port / network TAP (no IP address).
+interface = "eth1"
+modbus_port = 502
+
+[clients]
+# Hosts allowed to send Modbus WRITE commands (HMIs, engineering stations).
+# Writes from anything else raise UNAUTHORIZED_WRITE.
+authorized_writers = ["10.20.30.5", "10.20.30.6"]
+
+# Asset inventory: names shown in alerts. The scanner also reads `cpe` for
+# exact CVE matching, and flags discovered hosts that are NOT listed here.
+[[assets]]
+ip = "10.20.30.10"
+name = "PLC-1 feeder bus"
+cpe = "cpe:2.3:o:schneider-electric:modicon_m340_firmware:3.40"
+
+[[assets]]
+ip = "10.20.30.5"
+name = "HMI-1 control room"
+
+[[assets]]
+ip = "10.20.30.6"
+name = "ENG-1 engineering workstation"
+
+[detection]
+# learn   : record normal traffic for learn_seconds, then switch to enforce
+# enforce : alert on new devices / conversations / function codes
+# off     : rule-based detection only
+mode = "learn"
+learn_seconds = 604800          # one week captures weekly batch jobs
+baseline_path = "/var/log/ics/baseline.json"
+alert_log_path = "/var/log/ics/alerts.jsonl"
+flood_window_seconds = 2.0
+flood_threshold = 15
+exception_threshold = 10        # error responses to one client...
+exception_window_seconds = 60   # ...within this window = scanning
+
+# PLC programming / stop / start from an engineering station OUTSIDE these
+# windows raises HIGH. From any other host it is always CRITICAL.
+# Times are the sensor's local time - keep it NTP-synced.
+[[detection.maintenance_windows]]
+days = ["sat"]
+start = "02:00"
+end = "06:00"
+
+# Safe operating ranges for holding registers (checked on writes and reads).
+[[registers.ranges]]
+device = "10.20.30.10"
+address = 0
+name = "bus_voltage_v"
+unit = "V"
+min = 13200
+max = 13800
+
+[[registers.ranges]]
+device = "10.20.30.10"
+address = 2
+name = "frequency_centihz"
+unit = "cHz"
+min = 5950
+max = 6050
+
+[notify]
+min_severity = "HIGH"           # CRITICAL | HIGH | MEDIUM | LOW | INFO
+dedupe_seconds = 300            # same alert type+source+dest at most every 5 min
+webhook_format = "slack"        # slack | teams | generic
+# webhook_url: set ICS_WEBHOOK_URL in the environment instead
+syslog_host = ""                # e.g. your SIEM / Wazuh manager
+syslog_port = 514

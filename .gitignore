@@ -3,8 +3,19 @@ __pycache__/
 *.egg-info/
 .venv/
 venv/
+.pytest_cache/
 logs/
 *.log
 .DS_Store
 .idea/
 .vscode/
+
+# Sensor deployment: secrets, site data, evidence
+sensor/.env
+sensor/site.toml
+sensor/logs/
+sensor/captures/
+sensor/tls/
+# Scanner outputs and CVE cache
+data/
+out/

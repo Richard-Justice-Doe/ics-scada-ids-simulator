@@ -1,12 +1,19 @@
-# ICS/SCADA Intrusion Detection Simulator
+# ICS/SCADA Intrusion Detection
 
-Isolated **defensive** lab: a simulated 13.8 kV distribution-bus PLC, an authorized HMI, a network TAP/IDS, and an **opt-in** traffic generator used only to exercise detection.
+**Defensive** ICS/OT security toolkit with two parts:
 
-This project is **not** an attack tool. Do not connect it to real industrial control systems, production networks, or any equipment you do not own.
+1. **A Docker lab** (this directory): a simulated 13.8 kV distribution-bus PLC, an authorized HMI, the passive IDS, a honeypot canary, and an **opt-in** traffic generator for exercising detection.
+2. **Production tooling** for networks you own or are authorized to assess:
+   - [sensor/](sensor/): passive Zeek + Suricata + Modbus IDS stack for a SPAN/TAP port
+   - [honeypot/](honeypot/): canary decoys
+   - [scanner/](scanner/): scoped, read-only vulnerability assessment
+   - [integrations/](integrations/): SIEM hookup
+   - [docs/](docs/): deployment guide, IR playbook, scan authorization template
 
 ## Ethical-use disclaimer
 
-- Use this repository only on the Docker Compose network defined here (`172.28.0.0/24`).
+- Run the lab only on the Docker Compose network defined here (`172.28.0.0/24`).
+- Run the sensor, canary and scanner only on networks you own or have written authorization to assess.
 - The traffic generator (`attacker/attacker.py`) **refuses any target other than** `172.28.0.10` (the lab PLC).
 - Do not point these scripts at real substations, plants, BMS, or third-party hosts.
 - Simulated “attacks” are ordinary Modbus/TCP reads and writes against a fake PLC so students can watch the detector. They are not exploits.
@@ -41,20 +48,25 @@ flowchart LR
 | hmi | 172.28.0.20 | Authorized poller |
 | monitor | (PLC netns) | IDS TAP + optional Flask UI on port 8080 |
 | attacker | 172.28.0.30 | Compose profile `attack` — not started by default |
+| canary | 172.28.0.40 | Honeypot on an unused IP — any connection is a CRITICAL alert |
 
 **Why the monitor shares the PLC network namespace:** Docker bridge networks behave like switches, so a third container would not see unicast Modbus between HMI and PLC. Placing the detector as a sidecar TAP on the PLC interface matches a switch SPAN port on the PLC segment.
 
 ## Requirements
 
 - Docker Engine + Docker Compose v2
-- Ports `502` and `8080` free on the host (published from the PLC container)
+- Ports `502` and `8080` free on the host (published on `127.0.0.1` only)
 
 ## How to run the normal simulation
 
 ```bash
-docker compose up -d --build plc hmi monitor
+docker compose up -d --build plc hmi monitor canary
 docker compose logs -f plc hmi monitor
 ```
+
+The detector spends its first 60 s **learning** the HMI's normal traffic
+(`DETECTOR_MODE=learn`), then switches to **enforce** and flags anything new.
+Wait for the `BASELINE_LEARNED` message before running the attack demo.
 
 Expected PLC output (values stay inside the normal band and update every 3–5 s):
 
@@ -104,17 +116,36 @@ Any `--target` other than `172.28.0.10` is refused:
 [ERROR] Refusing to run: target 8.8.8.8 is not the isolated lab PLC (172.28.0.10).
 ```
 
+Touch the honeypot canary from inside the lab:
+
+```bash
+docker compose exec hmi python -c "import socket; socket.create_connection(('172.28.0.40', 502), 3).close()"
+```
+
 ## How detection works
 
-`monitor/detector.py` sniffs `tcp port 502` on the PLC TAP and flags:
+`monitor/detector.py` captures `tcp port 502` on the PLC TAP and feeds
+`monitor/engine.py`. TCP segments are reassembled per flow
+(`shared/modbus.py`), so Modbus frames split across packets or retransmitted
+are handled correctly. Every alert carries a **MITRE ATT&CK for ICS** technique where one applies.
 
-1. **UNAUTHORIZED_WRITE** — Modbus FC06/FC16 from an IP that is not the HMI (`172.28.0.20`).
-2. **OUT_OF_RANGE** — register values outside the table above (on writes and on read responses).
-3. **FLOOD** — 15 or more Modbus requests from one source inside a 2-second window.
+| Alert | Severity | Trigger | ATT&CK |
+| --- | --- | --- | --- |
+| `UNAUTHORIZED_WRITE` | HIGH | Any write function code (5/6/15/16/21/22/23) from a host not in `authorized_writers` | T0855 |
+| `OUT_OF_RANGE` | HIGH | A write sets a register outside its configured safe range | T0836 |
+| `PROCESS_VALUE_OUT_OF_RANGE` | MEDIUM | A read response contains an out-of-range value (address taken from the matching request) | — |
+| `DEVICE_RESTART` / `FORCE_LISTEN_ONLY` | CRITICAL | FC8 diagnostics that knock a device offline | T0816 / T0814 |
+| `ENGINEERING_COMMAND` | CRITICAL / HIGH | Schneider UMAS program download/upload or PLC start/stop. CRITICAL from non-engineering hosts; HIGH from engineering hosts outside a maintenance window | T0843 / T0845 / T0858 |
+| `RECON_DEVICE_ID` | MEDIUM | Device identification (FC43/FC17) from an unknown host | T0888 |
+| `RECON_SCAN` | MEDIUM | Burst of exception responses to one client (function-code/address scanning) | T0846 |
+| `FLOOD` | HIGH | 15+ requests from one source within 2 s | T0814 |
+| `NEW_DEVICE` / `NEW_TALKER` / `NEW_FUNCTION_CODE` | HIGH / MEDIUM | Traffic not seen during the baseline learning period | — |
+| `HONEYPOT_TOUCH` | CRITICAL | Any connection to the canary (`honeypot/canary.py`) | T0846 |
 
-Alerts are printed to the console and appended as JSON lines to `logs/monitor/alerts.jsonl`.
+Alerts go to the console, to `logs/monitor/alerts.jsonl`, and optionally to
+Slack/Teams/webhook and syslog (`shared/notify.py`, with severity threshold and dedupe).
 
-### Sample detector output (captured in this lab)
+### Example alert (format)
 
 ```
 ============================================================
@@ -122,38 +153,15 @@ Alerts are printed to the console and appended as JSON lines to `logs/monitor/al
   Type     : UNAUTHORIZED_WRITE
   Severity : HIGH
   Source   : 172.28.0.30
-  Target   : 172.28.0.10 (PLC)
-  Details  : Modbus FC06 write from unexpected source 172.28.0.30
-             (authorized HMI=['172.28.0.20']) to HR0 (bus_voltage_v) value=50000
-============================================================
-
-============================================================
-[ICS-IDS ALERT] 2026-08-26T10:45:05Z
-  Type     : OUT_OF_RANGE
-  Severity : HIGH
-  Source   : 172.28.0.30
-  Target   : 172.28.0.10 (PLC)
-  Details  : Write injected out-of-range value: HR0 bus_voltage_v=50000V
-             (allowed 13200-13800)
-============================================================
-
-============================================================
-[ICS-IDS ALERT] 2026-08-26T10:45:09Z
-  Type     : FLOOD
-  Severity : HIGH
-  Source   : 172.28.0.30
-  Target   : 172.28.0.10 (PLC)
-  Details  : 15 Modbus requests in 2.0s (threshold 15)
+  Target   : 172.28.0.10 (plc)
+  ATT&CK   : T0855 Unauthorized Command Message
+  Details  : Modbus write_single_register (FC6) from non-authorized host 172.28.0.30 to HR0 values=[50000] (authorized writers=['172.28.0.20'])
 ============================================================
 ```
 
-Raw JSONL (also stored in `samples/alerts.jsonl`):
-
-```json
-{"timestamp": "2026-08-26T10:45:05Z", "alert_type": "UNAUTHORIZED_WRITE", "severity": "HIGH", "source_ip": "172.28.0.30", "dest_ip": "172.28.0.10", "asset": "plc", "details": "Modbus FC06 write from unexpected source 172.28.0.30 (authorized HMI=['172.28.0.20']) to HR0 (bus_voltage_v) value=50000", "function_code": 6, "register": 0, "value": 50000}
-{"timestamp": "2026-08-26T10:45:05Z", "alert_type": "OUT_OF_RANGE", "severity": "HIGH", "source_ip": "172.28.0.30", "dest_ip": "172.28.0.10", "asset": "plc", "details": "Write injected out-of-range value: HR0 bus_voltage_v=50000V (allowed 13200-13800)", "function_code": 6, "register": 0, "value": 50000}
-{"timestamp": "2026-08-26T10:45:09Z", "alert_type": "FLOOD", "severity": "HIGH", "source_ip": "172.28.0.30", "dest_ip": "172.28.0.10", "asset": "plc", "details": "15 Modbus requests in 2.0s (threshold 15)", "request_count": 15}
-```
+The JSONL record holds the same fields plus `product`, `sensor`, an `attack`
+object, and rule-specific fields such as `function_code`, `register` and `values`.
+`samples/alerts.jsonl` shows the older, pre-ATT&CK format.
 
 ## Incident report
 
@@ -163,21 +171,54 @@ docker compose exec monitor python /app/report_generator.py
 
 Writes a Markdown summary to `logs/monitor/incident_report.md` and prints a console recap (time range, counts, types, assets).
 
-Dashboard JSON feed: [http://localhost:8080/api/alerts](http://localhost:8080/api/alerts)
+Dashboard: [http://localhost:8080](http://localhost:8080). It shows detector
+and canary alerts, and its JSON feed is at
+[http://localhost:8080/api/alerts](http://localhost:8080/api/alerts) (`?limit=N`).
+The lab runs the dashboard without a login on localhost only. Real
+deployments require `DASHBOARD_USER` and `DASHBOARD_PASSWORD_HASH`
+(`python monitor/app.py hash-password`) and should use TLS.
+
+## Using it on a real network (authorized use only)
+
+| Goal | Use | Guide |
+| --- | --- | --- |
+| Detect intruders on an OT segment (passive) | `sensor/` stack: Zeek + ICSNPP, Suricata + ICS rules, this Modbus engine, pcap ring buffer | [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) |
+| Catch scanners/intruders with near-zero false positives | `honeypot/` canary on unused OT IPs | [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) |
+| Find vulnerable and unknown assets (active, scoped) | `scanner/` with NVD/KEV CVE cache and asset inventory | [scanner/README.md](scanner/README.md) |
+| Central alerting, endpoint monitoring | Wazuh rules + Sysmon guidance | [integrations/README.md](integrations/README.md) |
+| Respond to alerts | IR playbook | [docs/INCIDENT_RESPONSE.md](docs/INCIDENT_RESPONSE.md) |
+| Approve an active scan | Authorization form | [docs/SCAN_AUTHORIZATION_TEMPLATE.md](docs/SCAN_AUTHORIZATION_TEMPLATE.md) |
+
+Site settings (authorized writers, assets, safe ranges, maintenance windows,
+notifications) live in one TOML file. See [config/site.example.toml](config/site.example.toml).
+
+**Active ICS scanning can disrupt fragile equipment. Scope tightly and
+coordinate with the asset owner.**
+
+## Tests
+
+```bash
+pip install -r requirements-dev.txt
+python -m pytest tests/
+```
+
+CI (`.github/workflows/ci.yml`) runs the tests and validates both compose files.
 
 ## Layout
 
 ```
-docker-compose.yml
-README.md
-shared/ics_config.py
-plc/Dockerfile  plc/requirements.txt  plc/plc_server.py
-hmi/Dockerfile  hmi/requirements.txt  hmi/hmi_client.py
-monitor/Dockerfile  monitor/requirements.txt
-monitor/detector.py  monitor/report_generator.py  monitor/app.py  monitor/start.sh
-attacker/Dockerfile  attacker/requirements.txt  attacker/attacker.py
-samples/alerts.jsonl
-logs/   (runtime; gitignored)
+docker-compose.yml          lab: plc, hmi, monitor, canary, attacker (opt-in)
+config/site.example.toml    site configuration for real deployments
+shared/                     ics_config (lab), site_config, modbus parser, alerts, notify, scope
+monitor/                    detector (capture), engine (rules), baseline, dashboard, report
+honeypot/                   canary decoy
+sensor/                     production stack: Zeek, Suricata + ICS rules, eve bridge, pcap
+scanner/                    scoped assessment: discover, assess, CVE feed, inventory
+integrations/               Wazuh rules/agent config, Sysmon guidance
+docs/                       deployment, IR playbook, scan authorization
+plc/ hmi/ attacker/         lab simulation services
+tests/                      pytest suite
+logs/                       runtime output (gitignored)
 ```
 
 ## Stop

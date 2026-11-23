@@ -1,0 +1,53 @@
+<!--
+  Wazuh rules for ICS IDS alerts (Modbus sensor, honeypot canary, Suricata bridge).
+  Install on the Wazuh MANAGER:  /var/ossec/etc/rules/ics_ids_rules.xml
+  then:  systemctl restart wazuh-manager
+  Rule IDs 100500-100519 are reserved for these rules; change them if they clash.
+-->
+<group name="ics,ics_ids,">
+
+  <!-- Base: any record written by the ICS alert sink -->
+  <rule id="100500" level="3">
+    <decoded_as>json</decoded_as>
+    <field name="product">^ics-ids$</field>
+    <description>ICS IDS: $(alert_type) $(source_ip) -> $(dest_ip)</description>
+  </rule>
+
+  <rule id="100501" level="13">
+    <if_sid>100500</if_sid>
+    <field name="severity">^CRITICAL$</field>
+    <description>ICS IDS CRITICAL: $(alert_type) from $(source_ip) to $(asset) [$(attack.id)] $(details)</description>
+    <group>ics_critical,</group>
+  </rule>
+
+  <rule id="100502" level="10">
+    <if_sid>100500</if_sid>
+    <field name="severity">^HIGH$</field>
+    <description>ICS IDS HIGH: $(alert_type) from $(source_ip) to $(asset) [$(attack.id)] $(details)</description>
+  </rule>
+
+  <rule id="100503" level="7">
+    <if_sid>100500</if_sid>
+    <field name="severity">^MEDIUM$</field>
+    <description>ICS IDS MEDIUM: $(alert_type) from $(source_ip) to $(asset)</description>
+  </rule>
+
+  <!-- Correlation: one source triggering several distinct ICS alerts quickly
+       (e.g. canary touch, then scanning, then writes) is an active intrusion. -->
+  <rule id="100510" level="14" frequency="3" timeframe="600">
+    <if_matched_group>ics_ids</if_matched_group>
+    <same_field>source_ip</same_field>
+    <different_field>alert_type</different_field>
+    <description>ICS IDS: multiple attack stages from $(source_ip) within 10 minutes</description>
+    <group>ics_critical,</group>
+  </rule>
+
+  <!-- Any honeypot touch is high-confidence: raise it on its own -->
+  <rule id="100511" level="14">
+    <if_sid>100501</if_sid>
+    <field name="alert_type">^HONEYPOT_TOUCH$</field>
+    <description>ICS canary touched by $(source_ip) on port $(port): likely intruder or scanner</description>
+    <group>ics_critical,</group>
+  </rule>
+
+</group>

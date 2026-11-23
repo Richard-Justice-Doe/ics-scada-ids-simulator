@@ -1,0 +1,29 @@
+<!--
+  Snippet for the Wazuh AGENT installed on the sensor host.
+  Merge into /var/ossec/etc/ossec.conf inside the <ossec_config> element,
+  adjusting paths to where sensor/docker-compose.yml writes its logs.
+-->
+<ossec_config>
+
+  <!-- ICS IDS alerts (Modbus sensor + Suricata bridge), one JSON object per line -->
+  <localfile>
+    <log_format>json</log_format>
+    <location>/opt/ics-sensor/logs/ics/alerts.jsonl</location>
+  </localfile>
+  <localfile>
+    <log_format>json</log_format>
+    <location>/opt/ics-sensor/logs/ics/suricata-alerts.jsonl</location>
+  </localfile>
+
+  <!-- Raw Suricata events: Wazuh ships Suricata decoders/rules out of the box -->
+  <localfile>
+    <log_format>json</log_format>
+    <location>/opt/ics-sensor/logs/suricata/eve.json</location>
+  </localfile>
+
+  <!-- Detect tampering with the sensor itself -->
+  <syscheck>
+    <directories check_all="yes" realtime="yes">/opt/ics-sensor/site.toml,/opt/ics-sensor/suricata</directories>
+  </syscheck>
+
+</ossec_config>

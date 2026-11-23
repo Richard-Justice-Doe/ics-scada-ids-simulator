@@ -1,0 +1,91 @@
+# Production sensor stack for a real OT segment.
+#
+# Run on a DEDICATED sensor host with two NICs:
+#   * capture NIC  -> switch SPAN port or network TAP, no IP address (SENSOR_IFACE)
+#   * management NIC -> your security/management network (dashboard, SIEM, updates)
+#
+#   cp .env.example .env     # fill in interface, networks, writers, dashboard creds
+#   docker compose up -d --build
+#
+# Everything here is passive: no service transmits on the capture interface.
+
+name: ics-sensor
+
+x-capture: &capture
+  network_mode: host
+  restart: unless-stopped
+  cap_add: [NET_ADMIN, NET_RAW]
+
+services:
+  # Modbus/TCP rule + baseline engine (this repo's monitor) and the dashboard.
+  ics-detector:
+    <<: *capture
+    build:
+      context: ..
+      dockerfile: monitor/Dockerfile
+    env_file: .env
+    environment:
+      ICS_SITE_CONFIG: /etc/ics/site.toml
+      DETECTOR_IFACE: ${SENSOR_IFACE:?set SENSOR_IFACE}
+      ENABLE_DASHBOARD: "1"
+      DASHBOARD_ALERT_FILES: /var/log/ics/alerts.jsonl /var/log/ics/suricata-alerts.jsonl
+    volumes:
+      - ./site.toml:/etc/ics/site.toml:ro
+      - ./logs/ics:/var/log/ics
+      - ${DASHBOARD_TLS_DIR:-./tls}:/etc/ics/tls:ro
+
+  # Signature IDS: ET Open + local ICS rules (Modbus/DNP3 app-layer enabled).
+  suricata:
+    <<: *capture
+    image: jasonish/suricata:7.0
+    cap_add: [NET_ADMIN, NET_RAW, SYS_NICE]
+    env_file: .env
+    entrypoint: ["/bin/sh", "/opt/sensor/entrypoint.sh"]
+    volumes:
+      - ./suricata/entrypoint.sh:/opt/sensor/entrypoint.sh:ro
+      - ./suricata/ics-local.rules:/etc/suricata/ics-local.rules:ro
+      - ./logs/suricata:/var/log/suricata
+      - suricata-rules:/var/lib/suricata
+
+  # Protocol analysis + passive asset inventory (Zeek + CISA ICSNPP parsers).
+  zeek:
+    <<: *capture
+    build:
+      context: ..
+      dockerfile: sensor/zeek/Dockerfile
+    env_file: .env
+    command: ["sh", "-c", "cd /logs && exec zeek -C -i \"$$SENSOR_IFACE\" /opt/sensor/site.zeek"]
+    volumes:
+      - ./logs/zeek:/logs
+
+  # Feeds Suricata alerts into the shared alert pipeline (dashboard + notifications).
+  eve-bridge:
+    build:
+      context: ..
+      dockerfile: sensor/bridge.Dockerfile
+    restart: unless-stopped
+    network_mode: host  # only for webhook/syslog egress via the management NIC
+    env_file: .env
+    environment:
+      ICS_SITE_CONFIG: /etc/ics/site.toml
+      EVE_PATH: /var/log/suricata/eve.json
+      BRIDGE_ALERT_LOG: /var/log/ics/suricata-alerts.jsonl
+    volumes:
+      - ./site.toml:/etc/ics/site.toml:ro
+      - ./logs/suricata:/var/log/suricata:ro
+      - ./logs/ics:/var/log/ics
+
+  # Rolling full-packet capture: evidence for investigations.
+  # Ring buffer of PCAP_FILES x PCAP_FILE_MB megabytes (default 48 x 500 MB = 24 GB).
+  pcap:
+    <<: *capture
+    build:
+      context: .
+      dockerfile: pcap/Dockerfile
+    env_file: .env
+    command: ["sh", "-c", "exec tcpdump -i \"$$SENSOR_IFACE\" -n -s 0 -Z root -C \"$${PCAP_FILE_MB:-500}\" -W \"$${PCAP_FILES:-48}\" -w /pcap/ics.pcap"]
+    volumes:
+      - ./captures:/pcap
+
+volumes:
+  suricata-rules:

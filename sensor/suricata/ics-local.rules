@@ -1,0 +1,27 @@
+# ICS/OT local rules for Suricata 7 (loaded in addition to ET Open).
+# Requires the Modbus and DNP3 app-layer parsers (enabled by entrypoint.sh).
+# Address groups HOME_NET and ICS_WRITERS are set from the sensor .env file.
+# metadata: mitre_ics = ATT&CK for ICS technique, ics_severity = override for the bridge.
+# SID range 1900000-1900999 is reserved for these rules.
+
+# --- Modbus: commands that take a device offline -------------------------------
+alert modbus any any -> $HOME_NET any (msg:"ICS Modbus Diagnostics Restart Communications (FC8/0x0001)"; modbus: function 8, subfunction 1; classtype:attempted-dos; metadata: mitre_ics T0816, ics_severity critical; sid:1900001; rev:1;)
+alert modbus any any -> $HOME_NET any (msg:"ICS Modbus Diagnostics Force Listen Only Mode (FC8/0x0004)"; modbus: function 8, subfunction 4; classtype:attempted-dos; metadata: mitre_ics T0814, ics_severity critical; sid:1900002; rev:1;)
+
+# --- Modbus: engineering / programming traffic ---------------------------------
+alert modbus !$ICS_WRITERS any -> $HOME_NET any (msg:"ICS Schneider UMAS (FC90) session from non-engineering host"; modbus: function 90; classtype:policy-violation; metadata: mitre_ics T0843, ics_severity critical; sid:1900003; rev:1;)
+
+# --- Modbus: writes from hosts that should never write -------------------------
+alert modbus !$ICS_WRITERS any -> $HOME_NET any (msg:"ICS Modbus write from non-engineering host"; modbus: access write; classtype:policy-violation; metadata: mitre_ics T0855, ics_severity high; sid:1900004; rev:1;)
+
+# --- Modbus: reconnaissance -----------------------------------------------------
+alert modbus !$ICS_WRITERS any -> $HOME_NET any (msg:"ICS Modbus Read Device Identification (FC43) from unknown host"; modbus: function 43; classtype:attempted-recon; metadata: mitre_ics T0888, ics_severity medium; sid:1900005; rev:1;)
+alert modbus !$ICS_WRITERS any -> $HOME_NET any (msg:"ICS Modbus Report Server ID (FC17) from unknown host"; modbus: function 17; classtype:attempted-recon; metadata: mitre_ics T0888, ics_severity medium; sid:1900006; rev:1;)
+alert tcp any any -> $HOME_NET 502 (msg:"ICS Modbus/TCP connection sweep (20+ SYNs in 60s from one source)"; flags:S; threshold: type both, track by_src, count 20, seconds 60; classtype:attempted-recon; metadata: mitre_ics T0846, ics_severity medium; sid:1900007; rev:1;)
+
+# --- DNP3: restarts ------------------------------------------------------------
+alert dnp3 any any -> $HOME_NET any (msg:"ICS DNP3 Cold Restart"; dnp3_func:cold_restart; classtype:attempted-dos; metadata: mitre_ics T0816, ics_severity critical; sid:1900010; rev:1;)
+alert dnp3 any any -> $HOME_NET any (msg:"ICS DNP3 Warm Restart"; dnp3_func:warm_restart; classtype:attempted-dos; metadata: mitre_ics T0816, ics_severity high; sid:1900011; rev:1;)
+
+# --- Other ICS protocols seen from outside the OT network ----------------------
+alert tcp !$HOME_NET any -> $HOME_NET [102,2404,20000,44818] (msg:"ICS protocol port reached from outside HOME_NET"; flow:to_server,established; classtype:policy-violation; metadata: mitre_ics T0846, ics_severity high; threshold: type limit, track by_src, count 1, seconds 300; sid:1900020; rev:1;)
