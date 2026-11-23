@@ -59,6 +59,9 @@ normal traffic, then switches to `enforce` automatically and writes
 `logs/ics/baseline.json`.
 
 - Learn only in a known-clean period, and cover weekly jobs (backups, reports).
+- Restarting the sensor keeps the existing baseline and enforces it immediately.
+  It never silently re-learns, because that would absorb whatever traffic happens
+  during the restart window.
 - Review `baseline.json` before trusting it. Every host in it is "approved".
 - After planned changes (new HMI, new PLC), delete the file and re-learn,
   or add the entries by hand.

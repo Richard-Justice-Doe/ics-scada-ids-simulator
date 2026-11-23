@@ -1,16 +1,24 @@
 """
-Read-only alert dashboard for the ICS sensor.
+ICS Security Console: the web interface.
+
+  * Alerts tab: every alert in plain English (what happened, what it means,
+    what to do), with severity filters, search and live updates.
+  * Scan network tab: a "Scan now" button. Nothing is scanned until a user
+    fills in the form, ticks the authorization box, clicks the button and
+    confirms. Disabled unless SCAN_ENABLED=1 (always off on passive sensors).
 
 Security:
-  * HTTP Basic auth is required: DASHBOARD_USER + DASHBOARD_PASSWORD_HASH.
-    Generate the hash with:  python app.py hash-password
-  * The server refuses to start without credentials unless
-    DASHBOARD_ALLOW_NO_AUTH=1 (only for the localhost-bound Docker lab).
-  * Optional TLS: DASHBOARD_TLS_CERT + DASHBOARD_TLS_KEY. In production,
-    putting a reverse proxy (nginx/Caddy) with TLS in front is preferred.
-  * Strict security headers; the page loads no scripts.
+  * Login required: DASHBOARD_USER + DASHBOARD_PASSWORD_HASH
+    (python app.py hash-password). DASHBOARD_ALLOW_NO_AUTH=1 is for the
+    localhost-only Docker lab.
+  * Optional HTTPS: DASHBOARD_TLS_CERT + DASHBOARD_TLS_KEY.
+  * CSRF token on every state-changing request; strict Content-Security-Policy;
+    the page renders all data with textContent (no HTML injection).
 
-Reads one or more alert JSONL files (DASHBOARD_ALERT_FILES, space/comma list).
+Other settings: DASHBOARD_ALERT_FILES, BASELINE_PATH, SITE_NAME,
+SCAN_ALLOWED_SCOPES (default "auto": private networks + networks this machine
+is on; set CIDRs to narrow or to allow other ranges), SCAN_DEFAULT_SCOPE,
+SCAN_INVENTORY, SCAN_CVE_CACHE, SCAN_OUTPUT_DIR, SCAN_PORTS, SCAN_MAX_SECONDS.
 """
 from __future__ import annotations
 
@@ -18,86 +26,104 @@ import getpass
 import hmac
 import json
 import os
+import secrets
 import sys
 from collections import Counter
+from datetime import datetime, timezone
+from pathlib import Path
 
-from flask import Flask, Response, render_template_string, request
+from flask import Flask, Response, jsonify, render_template, request, send_file
 from werkzeug.security import check_password_hash, generate_password_hash
 
-TABLE_LIMIT = 200
+UI_DIR = Path(__file__).resolve().parent / "ui"
+API_LIMIT_DEFAULT = 500
 API_LIMIT_MAX = 5000
 SEVERITIES = ["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"]
 DEFAULT_ALERT_FILE = "/var/log/ics/alerts.jsonl"
 
-PAGE = """<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta http-equiv="refresh" content="10">
-  <title>ICS IDS alerts</title>
-  <style>
-    :root { color-scheme: dark; }
-    body { font-family: ui-monospace, Consolas, monospace; margin: 0; background: #0b1220; color: #d6e2f0; }
-    header { background: #111b2e; border-bottom: 1px solid #243352; padding: 16px 24px; }
-    h1 { margin: 0 0 6px; font-size: 18px; }
-    .sub { color: #8aa0b8; font-size: 12px; }
-    main { padding: 20px 24px 40px; }
-    .stats { display: flex; gap: 12px; flex-wrap: wrap; margin-bottom: 18px; }
-    .card { background: #132033; border: 1px solid #243352; border-radius: 8px; padding: 12px 16px; min-width: 120px; }
-    .card .n { font-size: 22px; }
-    .types { color: #8aa0b8; font-size: 12px; margin-bottom: 14px; }
-    .wrap { overflow-x: auto; }
-    table { width: 100%; border-collapse: collapse; font-size: 12px; }
-    th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid #243352; vertical-align: top; }
-    th { color: #8aa0b8; }
-    .sev-CRITICAL { color: #ff4d6d; font-weight: 700; }
-    .sev-HIGH { color: #ff6b6b; font-weight: 700; }
-    .sev-MEDIUM { color: #ffb020; font-weight: 700; }
-    .sev-LOW, .sev-INFO { color: #7ee0a3; }
-    .empty { color: #8aa0b8; padding: 24px 0; }
-  </style>
-</head>
-<body>
-  <header>
-    <h1>ICS / SCADA intrusion detection</h1>
-    <div class="sub">{{ total }} alerts from {{ files|length }} source(s) &nbsp;|&nbsp; showing newest {{ alerts|length }} &nbsp;|&nbsp; auto-refresh 10s</div>
-  </header>
-  <main>
-    <div class="stats">
-      <div class="card"><div>Total</div><div class="n">{{ total }}</div></div>
-      {% for sev in severities %}
-      <div class="card"><div>{{ sev }}</div><div class="n sev-{{ sev }}">{{ by_severity.get(sev, 0) }}</div></div>
-      {% endfor %}
-    </div>
-    {% if by_type %}
-    <div class="types">{% for t, n in by_type %}{{ t }}: {{ n }}{% if not loop.last %} &nbsp;·&nbsp; {% endif %}{% endfor %}</div>
-    {% endif %}
-    {% if alerts %}
-    <div class="wrap"><table>
-      <thead><tr><th>Time (UTC)</th><th>Sev</th><th>Type</th><th>ATT&amp;CK</th><th>Source</th><th>Target</th><th>Sensor</th><th>Details</th></tr></thead>
-      <tbody>
-      {% for a in alerts %}
-        <tr>
-          <td>{{ a.timestamp }}</td>
-          <td class="sev-{{ a.severity }}">{{ a.severity }}</td>
-          <td>{{ a.alert_type }}</td>
-          <td>{% if a.attack %}{{ a.attack.id }} {{ a.attack.name }}{% endif %}</td>
-          <td>{{ a.source_ip }}</td>
-          <td>{{ a.dest_ip }}{% if a.asset and a.asset != a.dest_ip %} ({{ a.asset }}){% endif %}</td>
-          <td>{{ a.sensor }}</td>
-          <td>{{ a.details }}</td>
-        </tr>
-      {% endfor %}
-      </tbody>
-    </table></div>
-    {% else %}
-      <div class="empty">No alerts yet.</div>
-    {% endif %}
-  </main>
-</body>
-</html>
-"""
+# Plain-English explanation for every alert type the sensors can raise.
+ALERT_INFO = {
+    "UNAUTHORIZED_WRITE": {
+        "title": "Unauthorized command to a controller",
+        "meaning": "A device that is not an approved HMI or engineering station sent a command that changes values in a PLC.",
+        "action": "Find out who owns the source device. If no approved work is happening, block it at the OT firewall and ask operations to check the PLC values.",
+    },
+    "OUT_OF_RANGE": {
+        "title": "Dangerous value written",
+        "meaning": "A command tried to set a value outside its safe operating range.",
+        "action": "Ask operations to check the process right away and confirm what value the PLC is using.",
+    },
+    "PROCESS_VALUE_OUT_OF_RANGE": {
+        "title": "Reading outside safe range",
+        "meaning": "The PLC is reporting a value outside its safe range. It could be manipulated data or a real process problem.",
+        "action": "Have operations compare it with physical gauges or readings.",
+    },
+    "DEVICE_RESTART": {
+        "title": "Device restart command",
+        "meaning": "Someone sent a command that restarts a device's communications. Control can be lost for a moment.",
+        "action": "Check the device is still responding to the HMI and find the source of the command.",
+    },
+    "FORCE_LISTEN_ONLY": {
+        "title": "Device silenced",
+        "meaning": "A command told a device to stop answering. It stays silent until restarted.",
+        "action": "The device may need a restart on site. Block the source of the command.",
+    },
+    "ENGINEERING_COMMAND": {
+        "title": "PLC programming or stop/start",
+        "meaning": "Someone tried to change the PLC's program, read it out, or stop/start the PLC.",
+        "action": "Confirm with the OT engineer whether this was approved. If not, block the source and compare the PLC program with the known-good backup.",
+    },
+    "RECON_DEVICE_ID": {
+        "title": "Device fingerprinting",
+        "meaning": "An unknown host asked a device for its make, model and firmware. This is often an attacker's first step.",
+        "action": "Identify the source host and check whether it should be on this network.",
+    },
+    "RECON_SCAN": {
+        "title": "Scanning detected",
+        "meaning": "A host is probing devices for valid commands or addresses and getting many error replies.",
+        "action": "Identify the source. Unless it is an approved scan, treat it as an intrusion attempt.",
+    },
+    "DIAGNOSTICS": {
+        "title": "Diagnostics from an unknown host",
+        "meaning": "An unapproved host used Modbus diagnostic commands.",
+        "action": "Identify the source host.",
+    },
+    "FLOOD": {
+        "title": "Request flood",
+        "meaning": "One source sent far more requests than normal, which can overload a PLC.",
+        "action": "Check the HMI is still updating, then block or rate-limit the source.",
+    },
+    "NEW_DEVICE": {
+        "title": "New device on the control network",
+        "meaning": "A device never seen during the learning period started talking to the control system.",
+        "action": "Is it new, approved equipment? If not, find it (switch port, MAC address) and disconnect it.",
+    },
+    "NEW_TALKER": {
+        "title": "New connection between devices",
+        "meaning": "Two known devices started talking that never did before.",
+        "action": "Check with operations whether this matches a recent change.",
+    },
+    "NEW_FUNCTION_CODE": {
+        "title": "New kind of command",
+        "meaning": "A known device used a type of command it never used before.",
+        "action": "Check whether software on that device was changed or updated.",
+    },
+    "HONEYPOT_TOUCH": {
+        "title": "Decoy device touched",
+        "meaning": "Something connected to the decoy device. Nothing legitimate should ever do this.",
+        "action": "Treat it as an intrusion unless it was an approved scan. Investigate the source host now.",
+    },
+    "SURICATA": {
+        "title": "Known attack pattern",
+        "meaning": "Suricata matched network traffic against a known attack or malware signature.",
+        "action": "Read the signature name in the details and investigate the source host.",
+    },
+    "BASELINE_LEARNED": {
+        "title": "Learning complete",
+        "meaning": "The sensor finished learning normal traffic and now alerts on anything new.",
+        "action": "No action needed.",
+    },
+}
 
 
 def alert_files() -> list[str]:
@@ -121,7 +147,7 @@ def read_alerts(paths: list[str]) -> list[dict]:
                         continue
                     if isinstance(record, dict):
                         alerts.append(record)
-        except FileNotFoundError:
+        except (FileNotFoundError, PermissionError):
             continue
     alerts.sort(key=lambda a: str(a.get("timestamp", "")), reverse=True)
     return alerts
@@ -135,39 +161,68 @@ def summarize(alerts: list[dict]) -> dict:
     }
 
 
+def baseline_status(path: str | None) -> dict | None:
+    if not path:
+        return None
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except FileNotFoundError:
+        return {"mode": "learning"}
+    except (OSError, json.JSONDecodeError):
+        return {"mode": "unknown"}
+    return {"mode": "enforcing", "devices": len(data.get("devices", [])),
+            "conversations": len(data.get("talkers", [])), "saved": data.get("saved")}
+
+
 def create_app(
     paths: list[str] | None = None,
     *,
     user: str | None = None,
     password_hash: str | None = None,
     allow_no_auth: bool = False,
+    scan_manager=None,
+    baseline_path: str | None = None,
+    site_name: str = "",
 ) -> Flask:
     if not allow_no_auth and not (user and password_hash):
         raise ValueError("dashboard credentials required (or allow_no_auth for the lab)")
-    app = Flask(__name__)
+    app = Flask(__name__, template_folder=str(UI_DIR), static_folder=str(UI_DIR), static_url_path="/ui")
     files = paths or alert_files()
+    csrf_token = secrets.token_urlsafe(32)
+
+    def current_user() -> str:
+        auth = request.authorization
+        return auth.username if (auth and auth.username) else "lab-user"
+
+    def error(message: str, status: int):
+        return jsonify({"error": message}), status
 
     @app.before_request
     def require_auth():
-        if allow_no_auth or request.path == "/healthz":
+        if request.path == "/healthz":
             return None
-        auth = request.authorization
-        if (
-            auth is not None
-            and auth.username is not None
-            and auth.password is not None
-            and hmac.compare_digest(auth.username.encode(), user.encode())
-            and check_password_hash(password_hash, auth.password)
-        ):
-            return None
-        return Response("Authentication required\n", 401,
-                        {"WWW-Authenticate": 'Basic realm="ICS IDS", charset="UTF-8"'})
+        if not allow_no_auth:
+            auth = request.authorization
+            ok = (
+                auth is not None and auth.username is not None and auth.password is not None
+                and hmac.compare_digest(auth.username.encode(), user.encode())
+                and check_password_hash(password_hash, auth.password)
+            )
+            if not ok:
+                return Response("Authentication required\n", 401,
+                                {"WWW-Authenticate": 'Basic realm="ICS Security Console", charset="UTF-8"'})
+        if request.method == "POST":
+            sent = request.headers.get("X-CSRF-Token", "")
+            if not hmac.compare_digest(sent.encode(), csrf_token.encode()):
+                return error("Security check failed. Reload the page and try again.", 403)
+        return None
 
     @app.after_request
     def security_headers(resp):
         resp.headers["Content-Security-Policy"] = (
-            "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; "
-            "base-uri 'none'; form-action 'none'"
+            "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
+            "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
         )
         resp.headers["X-Content-Type-Options"] = "nosniff"
         resp.headers["Referrer-Policy"] = "no-referrer"
@@ -176,21 +231,110 @@ def create_app(
 
     @app.get("/")
     def index():
-        alerts = read_alerts(files)
-        summary = summarize(alerts)
-        return render_template_string(
-            PAGE, alerts=alerts[:TABLE_LIMIT], files=files, severities=SEVERITIES, **summary,
-        )
+        return render_template("index.html", csrf=csrf_token, site=site_name or "ICS / OT network")
+
+    @app.get("/api/meta")
+    def api_meta():
+        scan = (scan_manager.config() if scan_manager else
+                {"enabled": False, "reason": "Scanning is turned off here. Passive sensors never send "
+                 "traffic. Run the console on your assessment host with SCAN_ENABLED=1 to scan."})
+        return jsonify({"site": site_name, "user": current_user(), "alert_info": ALERT_INFO,
+                        "severities": SEVERITIES, "scan": scan})
 
     @app.get("/api/alerts")
     def api_alerts():
         try:
-            limit = max(1, min(int(request.args.get("limit", TABLE_LIMIT)), API_LIMIT_MAX))
+            limit = max(1, min(int(request.args.get("limit", API_LIMIT_DEFAULT)), API_LIMIT_MAX))
         except ValueError:
-            limit = TABLE_LIMIT
+            limit = API_LIMIT_DEFAULT
         alerts = read_alerts(files)
-        body = {**summarize(alerts), "alerts": alerts[:limit]}
+        body = {**summarize(alerts), "alerts": alerts[:limit], "baseline": baseline_status(baseline_path),
+                "generated": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
         return Response(json.dumps(body, default=str), mimetype="application/json")
+
+    # ------------------------------------------------------------- scanning
+    class ScanningDisabled(Exception):
+        pass
+
+    @app.errorhandler(ScanningDisabled)
+    def scanning_disabled(_exc):
+        return error("Scanning is turned off on this console.", 403)
+
+    def scanning():
+        if scan_manager is None:
+            raise ScanningDisabled()
+        return scan_manager
+
+    @app.post("/api/scan")
+    def api_scan_start():
+        manager = scanning()
+        body = request.get_json(silent=True) or {}
+        from scan_runner import ScanError
+        try:
+            meta = manager.start(
+                scope_text=str(body.get("scope", "")),
+                ticket=str(body.get("ticket", "")),
+                authorized=body.get("authorized") is True,
+                operator=current_user(),
+                gentle=body.get("gentle", True) is not False,
+                modbus_probe=body.get("modbus_probe", True) is not False,
+                profile=str(body.get("profile", "standard")),
+            )
+        except ScanError as exc:
+            return error(str(exc), exc.status)
+        return jsonify(meta), 202
+
+    @app.get("/api/scan/status")
+    def api_scan_status():
+        return jsonify(scanning().status())
+
+    @app.post("/api/scan/cancel")
+    def api_scan_cancel():
+        from scan_runner import ScanError
+        try:
+            return jsonify(scanning().cancel())
+        except ScanError as exc:
+            return error(str(exc), exc.status)
+
+    @app.get("/api/scan/history")
+    def api_scan_history():
+        return jsonify(scanning().history())
+
+    @app.get("/api/scan/<scan_id>")
+    def api_scan_results(scan_id):
+        from scan_runner import ScanError
+        try:
+            return jsonify(scanning().results(scan_id))
+        except ScanError as exc:
+            return error(str(exc), exc.status)
+
+    @app.get("/api/scan/<scan_id>/report")
+    def api_scan_report(scan_id):
+        from scan_runner import ScanError
+        try:
+            path = scanning().report_path(scan_id)
+        except ScanError as exc:
+            return error(str(exc), exc.status)
+        return send_file(path, mimetype="text/markdown", as_attachment=True,
+                         download_name=f"scan-{scan_id}.md")
+
+    def vulndb():
+        updater = getattr(scanning(), "vulndb", None)
+        if updater is None:
+            raise ScanningDisabled()
+        return updater
+
+    @app.get("/api/vulndb")
+    def api_vulndb_status():
+        return jsonify(vulndb().status())
+
+    @app.post("/api/vulndb/update")
+    def api_vulndb_update():
+        from scan_runner import ScanError
+        try:
+            return jsonify(vulndb().start()), 202
+        except ScanError as exc:
+            return error(str(exc), exc.status)
 
     @app.get("/healthz")
     def healthz():
@@ -199,9 +343,25 @@ def create_app(
     return app
 
 
+def build_scan_manager():
+    if os.environ.get("SCAN_ENABLED") != "1":
+        return None
+    from scan_runner import ScanManager
+    return ScanManager(
+        os.environ.get("SCAN_OUTPUT_DIR", "/var/lib/ics-console/scans"),
+        os.environ.get("SCAN_ALLOWED_SCOPES", "auto"),
+        scanner_home=os.environ.get("SCANNER_HOME", str(Path(__file__).resolve().parent)),
+        default_scope=os.environ.get("SCAN_DEFAULT_SCOPE", ""),
+        inventory=os.environ.get("SCAN_INVENTORY"),
+        cve_cache=os.environ.get("SCAN_CVE_CACHE", "/var/lib/ics-console/cve_cache.json"),
+        ports=os.environ.get("SCAN_PORTS"),
+        max_seconds=float(os.environ.get("SCAN_MAX_SECONDS", "3600")),
+    )
+
+
 def main(argv: list[str]) -> int:
     if argv[1:2] == ["hash-password"]:
-        password = getpass.getpass("Dashboard password: ")
+        password = getpass.getpass("Console password: ")
         if len(password) < 12:
             print("Use at least 12 characters.", file=sys.stderr)
             return 2
@@ -219,8 +379,17 @@ def main(argv: list[str]) -> int:
               "(python app.py hash-password).", file=sys.stderr)
         return 2
     if allow_no_auth:
-        print("WARNING: dashboard authentication disabled (lab mode). Never use this on a real network.",
-              file=sys.stderr)
+        print("WARNING: console login disabled (lab mode). Never use this on a real network.", file=sys.stderr)
+
+    try:
+        scan_manager = build_scan_manager()
+    except Exception as exc:  # noqa: BLE001 - bad SCAN_* setting: refuse to start with a clear message
+        print(f"Refusing to start: {exc}", file=sys.stderr)
+        return 2
+    if scan_manager:
+        print(f"Scan button enabled. Detected networks: "
+              f"{', '.join(str(n) for n in scan_manager.detected) or 'none'}; "
+              f"allowed: {scan_manager.allowed_label}", file=sys.stderr)
 
     cert, key = os.environ.get("DASHBOARD_TLS_CERT"), os.environ.get("DASHBOARD_TLS_KEY")
     ssl_context = (cert, key) if cert and key else None
@@ -228,14 +397,12 @@ def main(argv: list[str]) -> int:
         print("WARNING: serving plain HTTP. Set DASHBOARD_TLS_CERT/KEY or put a TLS reverse proxy in front.",
               file=sys.stderr)
 
-    app = create_app(user=user, password_hash=password_hash, allow_no_auth=allow_no_auth)
-    app.run(
-        host=os.environ.get("DASHBOARD_BIND", "0.0.0.0"),
-        port=int(os.environ.get("DASHBOARD_PORT", "8080")),
-        ssl_context=ssl_context,
-        threaded=True,
-        debug=False,
-    )
+    app = create_app(user=user, password_hash=password_hash, allow_no_auth=allow_no_auth,
+                     scan_manager=scan_manager, baseline_path=os.environ.get("BASELINE_PATH"),
+                     site_name=os.environ.get("SITE_NAME", ""))
+    app.run(host=os.environ.get("DASHBOARD_BIND", "0.0.0.0"),
+            port=int(os.environ.get("DASHBOARD_PORT", "8080")),
+            ssl_context=ssl_context, threaded=True, debug=False)
     return 0
 
 

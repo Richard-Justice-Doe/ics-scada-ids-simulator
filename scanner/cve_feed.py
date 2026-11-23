@@ -36,6 +36,28 @@ log = logging.getLogger("scanner.cve_feed")
 
 KEV_URL = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
 NVD_URL = "https://services.nvd.nist.gov/rest/json/cves/2.0"
+OUI_URL = "https://standards-oui.ieee.org/oui/oui.csv"
+
+# Server software the scanner can recognise from banners (scanner/fingerprint.py).
+# `update --common` downloads their CVEs so services on any device get matched.
+COMMON_PRODUCTS = [
+    "cpe:2.3:a:openbsd:openssh",
+    "cpe:2.3:a:matt_johnston:dropbear_ssh_server",
+    "cpe:2.3:a:dropbear_ssh_project:dropbear_ssh",
+    "cpe:2.3:a:apache:http_server",
+    "cpe:2.3:a:f5:nginx",
+    "cpe:2.3:a:nginx:nginx",
+    "cpe:2.3:a:microsoft:internet_information_services",
+    "cpe:2.3:a:lighttpd:lighttpd",
+    "cpe:2.3:a:embedthis:goahead",
+    "cpe:2.3:a:beasts:vsftpd",
+    "cpe:2.3:a:vsftpd_project:vsftpd",
+    "cpe:2.3:a:proftpd:proftpd",
+    "cpe:2.3:a:filezilla-project:filezilla_server",
+    "cpe:2.3:a:exim:exim",
+    "cpe:2.3:a:oracle:mysql",
+    "cpe:2.3:a:mariadb:mariadb",
+]
 USER_AGENT = "ics-assessment-scanner/1.0"
 PAGE_SIZE = 2000
 DELAY_NO_KEY = 6.5   # NVD public limit: 5 requests / 30 s
@@ -53,6 +75,29 @@ def _get_json(url: str, headers: dict | None = None, timeout: float = 60.0) -> d
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, **(headers or {})})
     with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 - fixed https URLs
         return json.load(resp)
+
+
+def _get_text(url: str, timeout: float = 120.0) -> str:
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 - fixed https URL
+        return resp.read().decode("utf-8", "replace")
+
+
+def parse_oui_csv(text: str) -> dict[str, str]:
+    """IEEE OUI registry CSV -> {"00000C": "Cisco Systems, Inc", ...}."""
+    import csv
+    import io
+    out = {}
+    for row in csv.DictReader(io.StringIO(text)):
+        prefix = (row.get("Assignment") or "").strip().upper()
+        name = (row.get("Organization Name") or "").strip()
+        if len(prefix) == 6 and name:
+            out[prefix] = name
+    return out
+
+
+def fetch_oui(get_text=_get_text) -> dict[str, str]:
+    return parse_oui_csv(get_text(OUI_URL))
 
 
 def fetch_kev() -> dict[str, dict]:
@@ -125,7 +170,8 @@ def fetch_nvd(*, keyword: str | None = None, cpe_prefix: str | None = None,
 
 
 def build_cache(keywords: list[str], cpes: list[str], *, api_key: str | None = None,
-                fetch_nvd_fn=fetch_nvd, fetch_kev_fn=fetch_kev, sleep=time.sleep) -> dict:
+                fetch_nvd_fn=fetch_nvd, fetch_kev_fn=fetch_kev, sleep=time.sleep,
+                fetch_oui_fn=None) -> dict:
     delay = DELAY_WITH_KEY if api_key else DELAY_NO_KEY
     cves: dict[str, dict] = {}
     prefixes = []
@@ -142,13 +188,41 @@ def build_cache(keywords: list[str], cpes: list[str], *, api_key: str | None = N
             cves[cve["id"]] = cve
         if i + 1 < len(queries):
             sleep(delay)
-    return {
+    log.info("Downloading CISA Known Exploited Vulnerabilities list")
+    cache = {
         "generated": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "sources": {"nvd": NVD_URL, "kev": KEV_URL},
         "queries": {"keywords": keywords, "cpes": list(dict.fromkeys(prefixes))},
         "kev": fetch_kev_fn(),
         "cves": sorted(cves.values(), key=lambda c: c["id"]),
     }
+    if fetch_oui_fn is not None:
+        log.info("Downloading IEEE network-card maker list (OUI)")
+        try:
+            cache["oui"] = fetch_oui_fn()
+        except Exception as exc:  # noqa: BLE001 - maker names are a nice-to-have
+            log.warning("Could not download the OUI list: %s", exc)
+    return cache
+
+
+def cache_summary(cache: dict) -> dict:
+    return {"generated": cache.get("generated"), "cves": len(cache.get("cves", [])),
+            "kev": len(cache.get("kev", {})), "oui": len(cache.get("oui", {}))}
+
+
+def meta_path(cache_path: str | Path) -> Path:
+    path = Path(cache_path)
+    return path.with_name(path.stem + ".meta.json")
+
+
+def write_cache(cache: dict, out: str | Path) -> None:
+    """Write the cache plus a small summary file (read by the console)."""
+    out = Path(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_name(out.name + ".tmp")
+    tmp.write_text(json.dumps({k: v for k, v in cache.items() if not k.startswith("_")}), encoding="utf-8")
+    os.replace(tmp, out)
+    meta_path(out).write_text(json.dumps(cache_summary(cache)), encoding="utf-8")
 
 
 def load_cache(path: str) -> dict:
@@ -211,6 +285,20 @@ def _tokens(text: str) -> set[str]:
             if len(t) >= 3 and t not in GENERIC_TOKENS}
 
 
+def _cpe_index(cache: dict) -> dict:
+    """(vendor, product) -> [(cve, cpe match)], built once per loaded cache."""
+    index = cache.get("_cpe_index")
+    if index is None:
+        index = {}
+        for cve in cache.get("cves", []):
+            for m in cve.get("cpe_matches", []):
+                parsed = parse_cpe(m.get("criteria", ""))
+                if parsed:
+                    index.setdefault((_norm(parsed["vendor"]), _norm(parsed["product"])), []).append((cve, m))
+        cache["_cpe_index"] = index
+    return index
+
+
 def match(cache: dict, *, identity: dict | None = None, cpe: str | None = None) -> list[dict]:
     """Candidate CVEs for one asset, KEV first, then by CVSS."""
     if cpe:
@@ -233,40 +321,43 @@ def match(cache: dict, *, identity: dict | None = None, cpe: str | None = None) 
 
     kev = cache.get("kev", {})
     best: dict[str, dict] = {}
-    for cve in cache.get("cves", []):
-        for m in cve.get("cpe_matches", []):
-            parsed = parse_cpe(m.get("criteria", ""))
-            if not parsed:
+    if product is not None:
+        candidates = _cpe_index(cache).get((vendor, product), [])
+    else:
+        candidates = ((cve, m) for cve in cache.get("cves", []) for m in cve.get("cpe_matches", []))
+    for cve, m in candidates:
+        parsed = parse_cpe(m.get("criteria", ""))
+        if not parsed:
+            continue
+        cve_vendor = _norm(parsed["vendor"])
+        if product is not None:  # known CPE (inventory or service banner): exact vendor+product
+            if cve_vendor != vendor or _norm(parsed["product"]) != product:
                 continue
-            cve_vendor = _norm(parsed["vendor"])
-            if product is not None:  # inventory CPE: exact vendor+product
-                if cve_vendor != vendor or _norm(parsed["product"]) != product:
-                    continue
-            else:  # inferred from the device banner: fuzzy
-                vendor_ok = cve_vendor == vendor or (len(cve_vendor) >= 4 and (cve_vendor in vendor or vendor in cve_vendor))
-                if not vendor_ok:
-                    continue
-                if not any(tok in product_text for tok in _tokens(parsed["product"].replace("_", " "))):
-                    continue
-            in_range = version_in_range(version, m) if version else None
-            if in_range is False:
+        else:  # inferred from the Modbus device identity: fuzzy
+            vendor_ok = cve_vendor == vendor or (len(cve_vendor) >= 4 and (cve_vendor in vendor or vendor in cve_vendor))
+            if not vendor_ok:
                 continue
-            if in_range:
-                confidence = "exact" if product is not None else "version"
-            else:
-                confidence = "product"
-            prev = best.get(cve["id"])
-            if prev is None or CONFIDENCE_RANK[confidence] > CONFIDENCE_RANK[prev["confidence"]]:
-                best[cve["id"]] = {
-                    "id": cve["id"],
-                    "severity": cve.get("severity"),
-                    "cvss": cve.get("cvss"),
-                    "description": cve.get("description", ""),
-                    "criteria": m.get("criteria"),
-                    "confidence": confidence,
-                    "kev": cve["id"] in kev,
-                    "kev_info": kev.get(cve["id"]),
-                }
+            if not any(tok in product_text for tok in _tokens(parsed["product"].replace("_", " "))):
+                continue
+        in_range = version_in_range(version, m) if version else None
+        if in_range is False:
+            continue
+        if in_range:
+            confidence = "exact" if product is not None else "version"
+        else:
+            confidence = "product"
+        prev = best.get(cve["id"])
+        if prev is None or CONFIDENCE_RANK[confidence] > CONFIDENCE_RANK[prev["confidence"]]:
+            best[cve["id"]] = {
+                "id": cve["id"],
+                "severity": cve.get("severity"),
+                "cvss": cve.get("cvss"),
+                "description": cve.get("description", ""),
+                "criteria": m.get("criteria"),
+                "confidence": confidence,
+                "kev": cve["id"] in kev,
+                "kev_info": kev.get(cve["id"]),
+            }
     return sorted(best.values(), key=lambda r: (not r["kev"], -(r["cvss"] or 0), r["id"]))
 
 
@@ -278,6 +369,9 @@ def main(argv: list[str] | None = None) -> int:
     upd.add_argument("--keyword", action="append", default=[], help="NVD keyword search (repeatable)")
     upd.add_argument("--cpe", action="append", default=[], help="CPE 2.3 name (repeatable)")
     upd.add_argument("--from-inventory", help="site.toml: use every [[assets]] cpe")
+    upd.add_argument("--common", action="store_true",
+                     help="Include common server software the scanner recognises (SSH, web, FTP, mail, databases)")
+    upd.add_argument("--oui", action="store_true", help="Also download the IEEE network-card maker list")
     upd.add_argument("--out", default="data/cve_cache.json")
     show = sub.add_parser("show", help="Summarize a cache file")
     show.add_argument("cache", nargs="?", default="data/cve_cache.json")
@@ -291,16 +385,22 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     cpes = list(args.cpe)
+    if args.common:
+        cpes += [f"{prefix}:*" for prefix in COMMON_PRODUCTS]
     if args.from_inventory:
         from scanner.inventory import load_inventory
         cpes += [a["cpe"] for a in load_inventory(args.from_inventory).values() if a.get("cpe")]
     if not (args.keyword or cpes):
-        parser.error("give at least one --keyword, --cpe or --from-inventory with cpe entries")
-    cache = build_cache(args.keyword, cpes, api_key=os.environ.get("NVD_API_KEY"))
-    out = Path(args.out)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(cache, indent=1), encoding="utf-8")
-    log.info("Wrote %s: %d CVEs, %d KEV entries", out, len(cache["cves"]), len(cache["kev"]))
+        parser.error("give at least one --keyword, --cpe, --common or --from-inventory with cpe entries")
+    try:
+        cache = build_cache(args.keyword, cpes, api_key=os.environ.get("NVD_API_KEY"),
+                            fetch_oui_fn=fetch_oui if args.oui else None)
+    except OSError as exc:
+        log.error("Download failed: %s (is this machine connected to the internet?)", exc)
+        return 1
+    write_cache(cache, args.out)
+    s = cache_summary(cache)
+    log.info("Wrote %s: %d CVEs, %d known-exploited, %d network-card makers", args.out, s["cves"], s["kev"], s["oui"])
     return 0
 
 

@@ -26,9 +26,9 @@ from collections import Counter
 from pathlib import Path
 
 from scanner import cve_feed
-from scanner.assess import assess
-from scanner.discover import DEFAULT_PORTS, discover
-from scanner.findings import render_console, render_markdown, utc_now, write_jsonl
+from scanner.assess import assess, describe
+from scanner.discover import PROFILES, discover
+from scanner.findings import render_console, render_markdown, utc_now, write_json, write_jsonl
 from scanner.inventory import InventoryError, load_inventory
 from shared.scope import ScopeError, resolve_scope
 
@@ -56,17 +56,25 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--operator", default=None, help="Who is running the scan (default: OS user).")
     p.add_argument("--allow-large-scope", action="store_true",
                    help="Permit a scope wider than /16 (guards against typos).")
-    p.add_argument("--ports", help=f"Comma-separated ports (default: {sorted(DEFAULT_PORTS)}).")
+    p.add_argument("--profile", choices=sorted(PROFILES), default="standard",
+                   help="standard: ~50 common industrial + IT services; thorough: ~130 services and every port "
+                        "on every device found (slower on firewalled devices).")
+    p.add_argument("--ports", help="Comma-separated ports to check instead of the profile's list.")
     p.add_argument("--timeout", type=float, default=1.5, help="Per-connection timeout (s).")
     p.add_argument("--workers", type=int, default=16, help="Max concurrent connections.")
     p.add_argument("--host-delay", type=float, default=0.0,
                    help="Delay between hosts (s); raise it for sensitive OT.")
     p.add_argument("--no-modbus-probe", action="store_true",
                    help="Skip read-only Modbus interrogation (port scan only).")
+    p.add_argument("--probe-silent", action="store_true",
+                   help="Probe every port even on addresses that never answer (finds hosts behind "
+                        "drop-all firewalls; much slower on mostly empty networks).")
     p.add_argument("--inventory", help="site.toml with [[assets]] (names, CPEs, unknown-asset detection).")
     p.add_argument("--cve-cache", help="Offline CVE cache from `python -m scanner.cve_feed update`.")
     p.add_argument("--jsonl", default="logs/scanner/findings.jsonl")
     p.add_argument("--markdown", default="logs/scanner/assessment.md")
+    p.add_argument("--devices-json", default="logs/scanner/devices.json",
+                   help="Write one summary per device found (used by the web console).")
     p.add_argument("--audit-log", default="logs/scanner/audit.jsonl")
     p.add_argument("-v", "--verbose", action="store_true")
     return p.parse_args(argv)
@@ -128,22 +136,28 @@ def main(argv: list[str] | None = None) -> int:
     meta = {"ticket": args.ticket.strip(), "operator": operator}
     logging.info("Authorized scope: %s (%d addresses) | ticket %s | operator %s",
                  scope, scope.size(), meta["ticket"], operator)
-    _audit(args.audit_log, {"event": "scan_start", **meta, "scope": str(scope),
-                            "ports": ports or sorted(DEFAULT_PORTS),
+    _audit(args.audit_log, {"event": "scan_start", **meta, "scope": str(scope), "profile": args.profile,
+                            "ports": ports or PROFILES[args.profile],
                             "modbus_probe": not args.no_modbus_probe})
     started = time.monotonic()
+    if not cache:
+        logging.info("No vulnerability database loaded: using built-in checks only "
+                     "(run `python -m scanner.cve_feed update --common --oui` for full CVE matching).")
 
     hosts = discover(scope, ports=ports, timeout=args.timeout, workers=args.workers,
-                     host_delay=args.host_delay, probe_modbus_devices=not args.no_modbus_probe)
-    logging.info("Discovery complete: %d responsive host(s)", len(hosts))
+                     host_delay=args.host_delay, probe_modbus_devices=not args.no_modbus_probe,
+                     skip_silent=not args.probe_silent, profile=args.profile)
+    logging.info("Discovery complete: %d device(s) found", len(hosts))
 
     findings = assess(hosts, cve_cache=cache, inventory=inventory)
+    devices = describe(hosts, findings, cve_cache=cache, inventory=inventory)
     print(render_console(findings, str(scope), meta))
 
     write_jsonl(findings, args.jsonl)
+    write_json(devices, args.devices_json)
     md = Path(args.markdown)
     md.parent.mkdir(parents=True, exist_ok=True)
-    md.write_text(render_markdown(findings, str(scope), meta), encoding="utf-8")
+    md.write_text(render_markdown(findings, str(scope), meta, devices), encoding="utf-8")
 
     _audit(args.audit_log, {"event": "scan_end", **meta, "scope": str(scope),
                             "hosts": len(hosts), "findings": len(findings),

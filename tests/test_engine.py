@@ -218,6 +218,17 @@ def test_enforce_without_baseline_file_falls_back_to_learning(tmp_path):
     assert base.mode == "learn"
 
 
+def test_restart_with_existing_baseline_enforces_immediately(tmp_path):
+    path = str(tmp_path / "baseline.json")
+    first = Baseline(path, "learn", learn_seconds=0)
+    first.observe(HMI, PLC, 3)
+    assert first.maybe_finish_learning()
+    # Sensor restarts with the same "learn" config: it must NOT re-learn.
+    restarted = Baseline(path, "learn", learn_seconds=3600)
+    assert restarted.mode == "enforce"
+    assert restarted.observe(ATTACKER, PLC, 3)[0][0] == "NEW_DEVICE"
+
+
 def test_alerts_written_as_jsonl(make, tmp_path):
     import json
     det, sink = make()

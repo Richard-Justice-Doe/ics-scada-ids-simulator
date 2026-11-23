@@ -88,6 +88,41 @@ def test_fetch_nvd_paginates():
     assert "startIndex=1" in urls[1] and "keywordSearch=modicon" in urls[0]
 
 
+def test_parse_oui_csv():
+    text = ("Registry,Assignment,Organization Name,Organization Address\n"
+            "MA-L,000C29,\"VMware, Inc.\",Palo Alto US\n"
+            "MA-L,0080F4,TELEMECANIQUE ELECTRIQUE,FR\n"
+            "MA-L,bad,Ignored,\n")
+    assert cve_feed.parse_oui_csv(text) == {"000C29": "VMware, Inc.", "0080F4": "TELEMECANIQUE ELECTRIQUE"}
+
+
+def test_write_cache_and_summary(tmp_path):
+    out = tmp_path / "cve_cache.json"
+    cache = {"generated": "2026-11-23T00:00:00Z", "kev": {"A": {}}, "cves": CACHE["cves"], "oui": {"000C29": "VMware"}}
+    cve_feed.match(cache, cpe="cpe:2.3:o:schneider-electric:modicon_m340_firmware:3.40")  # builds the in-memory index
+    cve_feed.write_cache(cache, out)
+    import json
+    saved = json.loads(out.read_text())
+    assert "_cpe_index" not in saved and len(saved["cves"]) == 3
+    assert json.loads(cve_feed.meta_path(out).read_text()) == {
+        "generated": "2026-11-23T00:00:00Z", "cves": 3, "kev": 1, "oui": 1}
+
+
+def test_update_common_queries_every_known_product(tmp_path, monkeypatch):
+    captured = {}
+
+    def fake_build(keywords, cpes, **kw):
+        captured["cpes"], captured["oui"] = cpes, kw.get("fetch_oui_fn")
+        return {"generated": "now", "kev": {}, "cves": []}
+
+    monkeypatch.setattr(cve_feed, "build_cache", fake_build)
+    assert cve_feed.main(["update", "--common", "--oui", "--out", str(tmp_path / "c.json")]) == 0
+    prefixes = {":".join(c.split(":")[:5]) for c in captured["cpes"]}
+    assert prefixes == set(cve_feed.COMMON_PRODUCTS)
+    assert captured["oui"] is cve_feed.fetch_oui
+    assert (tmp_path / "c.meta.json").exists()
+
+
 def test_build_cache_merges_queries():
     def fake_nvd(keyword=None, cpe_prefix=None, api_key=None):
         return [{"id": "CVE-A", "cpe_matches": []}, {"id": f"CVE-{keyword or 'cpe'}", "cpe_matches": []}]

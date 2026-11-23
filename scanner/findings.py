@@ -37,6 +37,12 @@ class Finding:
         return (SEVERITY_ORDER.get(self.severity, 99), self.host, self.port)
 
 
+def write_json(obj, path: str) -> None:
+    out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(obj, indent=1, default=str), encoding="utf-8")
+
+
 def write_jsonl(findings: list[Finding], path: str) -> None:
     out = Path(path)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -70,7 +76,29 @@ def render_console(findings: list[Finding], scope: str, meta: dict | None = None
     return "\n".join(rows)
 
 
-def render_markdown(findings: list[Finding], scope: str, meta: dict | None = None) -> str:
+def _devices_markdown(devices: list[dict]) -> list[str]:
+    lines = [
+        "## Devices found",
+        "",
+        "| Device | Type | Maker | Services (software) | Problems |",
+        "| --- | --- | --- | --- | --- |",
+    ]
+    for d in devices:
+        name = " / ".join(x for x in (d.get("name"), d.get("hostname")) if x)
+        label = f"{d['ip']}" + (f" ({name})" if name else "") + (f"<br>{d['mac']}" if d.get("mac") else "")
+        services = ", ".join(
+            f"{s['port']} {s.get('product') or s.get('service') or ''}{(' ' + s['version']) if s.get('version') else ''}".strip()
+            for s in d.get("services", [])) or "none open"
+        problems = ", ".join(f"{n} {sev.lower()}" for sev, n in sorted(
+            d.get("problems", {}).items(), key=lambda kv: SEVERITY_ORDER.get(kv[0], 99))) or "none"
+        cells = [label, d.get("type") or "", d.get("vendor") or "", services, problems]
+        lines.append("| " + " | ".join(str(c).replace("|", "\\|") for c in cells) + " |")
+    lines.append("")
+    return lines
+
+
+def render_markdown(findings: list[Finding], scope: str, meta: dict | None = None,
+                    devices: list[dict] | None = None) -> str:
     lines = [
         "# ICS Assessment Report",
         "",
@@ -83,6 +111,8 @@ def render_markdown(findings: list[Finding], scope: str, meta: dict | None = Non
         "are explicitly authorized to test.",
         "",
     ]
+    if devices is not None:
+        lines += _devices_markdown(devices)
     if findings:
         sev = Counter(f.severity for f in findings)
         lines += [

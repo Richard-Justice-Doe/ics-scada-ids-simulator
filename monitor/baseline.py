@@ -48,6 +48,12 @@ class Baseline:
         if mode == "enforce" and not loaded:
             log.warning("No baseline at %s - learning for %.0fs before enforcing", path, learn_seconds)
             mode = "learn"
+        elif mode == "learn" and loaded:
+            # Learning already finished once. Re-learning on every restart would
+            # silently absorb whatever traffic happens during that window
+            # (including an attacker's) into "normal". Re-learn only on purpose.
+            log.info("Existing baseline at %s - enforcing. Delete the file to re-learn.", path)
+            mode = "enforce"
         self.mode = mode
         self._learn_started = clock()
 

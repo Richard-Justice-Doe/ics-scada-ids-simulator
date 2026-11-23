@@ -29,6 +29,10 @@ services:
       DETECTOR_IFACE: ${SENSOR_IFACE:?set SENSOR_IFACE}
       ENABLE_DASHBOARD: "1"
       DASHBOARD_ALERT_FILES: /var/log/ics/alerts.jsonl /var/log/ics/suricata-alerts.jsonl
+      BASELINE_PATH: /var/log/ics/baseline.json
+      # The sensor is passive: its console shows alerts only, the Scan tab is
+      # disabled. Run console/ on a separate assessment host to scan.
+      SCAN_ENABLED: "0"
     volumes:
       - ./site.toml:/etc/ics/site.toml:ro
       - ./logs/ics:/var/log/ics

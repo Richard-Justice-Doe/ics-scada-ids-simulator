@@ -37,10 +37,9 @@ services:
     networks:
       ics-lab:
         ipv4_address: 172.28.0.10
-    # Published on localhost only: the lab dashboard runs without a login.
+    # Published on localhost only.
     ports:
       - "127.0.0.1:502:502"
-      - "127.0.0.1:8080:8080"
     volumes:
       - ./logs/plc:/var/log/ics
       - ./shared/ics_config.py:/app/ics_config.py:ro
@@ -91,11 +90,8 @@ services:
       - ./shared:/opt/shared:ro
     environment:
       PYTHONUNBUFFERED: "1"
-      ENABLE_DASHBOARD: "1"
-      # Lab only: the dashboard port is bound to 127.0.0.1 above. Real
-      # deployments must set DASHBOARD_USER / DASHBOARD_PASSWORD_HASH instead.
-      DASHBOARD_ALLOW_NO_AUTH: "1"
-      DASHBOARD_ALERT_FILES: /var/log/ics/alerts.jsonl /var/log/ics-canary/alerts.jsonl
+      # The web interface runs in the separate `console` service below.
+      ENABLE_DASHBOARD: "0"
       # Baseline: learn the HMI's normal traffic for 60 s, then enforce.
       DETECTOR_MODE: learn
       DETECTOR_LEARN_SECONDS: "60"
@@ -142,8 +138,43 @@ services:
       PYTHONUNBUFFERED: "1"
       PLC_HOST: "172.28.0.10"
 
+  # Web console: alerts in plain English + the "Scan now" button.
+  # Open http://localhost:8080
+  console:
+    build:
+      context: .
+      dockerfile: console/Dockerfile
+    container_name: ics-console
+    hostname: console
+    depends_on:
+      monitor:
+        condition: service_started
+    # No fixed IP: the console detects whatever network it is attached to.
+    networks:
+      - ics-lab
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ./logs/monitor:/var/log/ics:ro
+      - canary-logs:/var/log/ics-canary:ro
+      - ./config/lab_inventory.toml:/etc/ics/inventory.toml:ro
+      - console-data:/var/lib/ics-console
+    environment:
+      SITE_NAME: "Lab: simulated 13.8 kV substation"
+      # Lab only: no login, and the port is bound to 127.0.0.1 above.
+      # Real deployments must set DASHBOARD_USER / DASHBOARD_PASSWORD_HASH.
+      DASHBOARD_ALLOW_NO_AUTH: "1"
+      DASHBOARD_ALERT_FILES: /var/log/ics/alerts.jsonl /var/log/ics-canary/alerts.jsonl
+      BASELINE_PATH: /var/log/ics/baseline.json
+      # Scan button. No addresses are configured: the console suggests the
+      # network it is connected to and accepts any private network.
+      SCAN_ENABLED: "1"
+      SCAN_INVENTORY: /etc/ics/inventory.toml
+    restart: unless-stopped
+
 volumes:
   canary-logs:
+  console-data:
 
 networks:
   ics-lab:

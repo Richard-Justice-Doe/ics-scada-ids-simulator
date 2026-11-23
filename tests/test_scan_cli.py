@@ -13,6 +13,7 @@ def _free_port():
 
 def _args(tmp_path, *extra):
     return ["--jsonl", str(tmp_path / "f.jsonl"), "--markdown", str(tmp_path / "r.md"),
+            "--devices-json", str(tmp_path / "devices.json"),
             "--audit-log", str(tmp_path / "audit.jsonl"), *extra]
 
 
@@ -42,4 +43,7 @@ def test_scan_writes_report_and_audit(tmp_path):
     assert audit[0]["ticket"] == "CHG-42" and audit[0]["operator"] == "tester"
     assert audit[1]["hosts"] == 1
     report = (tmp_path / "r.md").read_text()
-    assert "CHG-42" in report and str(open_port) in report
+    assert "CHG-42" in report and str(open_port) in report and "## Devices found" in report
+    devices = json.loads((tmp_path / "devices.json").read_text())
+    assert [d["ip"] for d in devices] == ["127.0.0.1"]
+    assert [s["port"] for s in devices[0]["services"]] == [open_port]

@@ -31,24 +31,30 @@
   ┌─────────────┐  opt-in profile   │  monitor sidecar (SPAN/TAP)  │
   │ attacker    │ ───────────────►  │  shares PLC netns            │
   │ 172.28.0.30 │                   │  scapy sniff tcp/502         │
-  └─────────────┘                   │  dashboard :8080             │
-                                    └──────────────────────────────┘
+  └─────────────┘                   └──────────────────────────────┘
+  ┌─────────────┐  "Scan now"        ┌──────────────────────────────┐
+  │ console     │ ───────────────►  │ canary 172.28.0.40 (decoy)   │
+  │ (auto IP)   │  web UI :8080     └──────────────────────────────┘
+  └─────────────┘
 ```
 
 ```mermaid
 flowchart LR
   HMI["HMI 172.28.0.20<br/>authorized client"] -->|Modbus TCP 502| PLC["PLC 172.28.0.10<br/>pymodbus server"]
   ATT["attacker 172.28.0.30<br/>opt-in profile"] -.->|unauthorized write / flood| PLC
-  MON["monitor TAP<br/>detector + dashboard"] -.->|sniff eth0| PLC
+  MON["monitor TAP<br/>detector (listen-only)"] -.->|sniff eth0| PLC
+  CON["console (auto IP)<br/>web UI + Scan now"] -.->|on-demand scan| PLC
+  CON -.-> CAN["canary 172.28.0.40<br/>decoy"]
 ```
 
 | Host | IP | Role |
 | --- | --- | --- |
 | plc | 172.28.0.10 | Modbus/TCP server (sensor simulation) |
 | hmi | 172.28.0.20 | Authorized poller |
-| monitor | (PLC netns) | IDS TAP + optional Flask UI on port 8080 |
+| monitor | (PLC netns) | Passive IDS TAP; never sends traffic |
 | attacker | 172.28.0.30 | Compose profile `attack` — not started by default |
 | canary | 172.28.0.40 | Honeypot on an unused IP — any connection is a CRITICAL alert |
+| console | assigned automatically | Web interface at http://localhost:8080: alerts in plain English and the **Scan now** button |
 
 **Why the monitor shares the PLC network namespace:** Docker bridge networks behave like switches, so a third container would not see unicast Modbus between HMI and PLC. Placing the detector as a sidecar TAP on the PLC interface matches a switch SPAN port on the PLC segment.
 
@@ -60,9 +66,11 @@ flowchart LR
 ## How to run the normal simulation
 
 ```bash
-docker compose up -d --build plc hmi monitor canary
+docker compose up -d --build plc hmi monitor canary console
 docker compose logs -f plc hmi monitor
 ```
+
+Then open **http://localhost:8080**.
 
 The detector spends its first 60 s **learning** the HMI's normal traffic
 (`DETECTOR_MODE=learn`), then switches to **enforce** and flags anything new.
@@ -171,12 +179,50 @@ docker compose exec monitor python /app/report_generator.py
 
 Writes a Markdown summary to `logs/monitor/incident_report.md` and prints a console recap (time range, counts, types, assets).
 
-Dashboard: [http://localhost:8080](http://localhost:8080). It shows detector
-and canary alerts, and its JSON feed is at
-[http://localhost:8080/api/alerts](http://localhost:8080/api/alerts) (`?limit=N`).
-The lab runs the dashboard without a login on localhost only. Real
-deployments require `DASHBOARD_USER` and `DASHBOARD_PASSWORD_HASH`
-(`python monitor/app.py hash-password`) and should use TLS.
+## The web console
+
+Open **http://localhost:8080**. It has three tabs:
+
+- **Alerts**: every alert in plain English. Each one shows *what it means*
+  and *what to do*. Use the colored cards to filter by severity, plus search
+  and a type filter. Repeats of the same alert (same type, source and target
+  within 10 minutes) are grouped into one card with a count. The badge at the
+  top shows whether the sensor is still learning or already watching. The list
+  updates every 5 seconds.
+- **Scan network**: finds **every device** on the network (ping, quick port
+  check and ARP table) and identifies the software and version each one runs.
+  It then lists each device's problems: risky exposed services, built-in checks
+  for well-known critical flaws, and every matching CVE from the NIST database.
+  Actively exploited ones (CISA KEV) are flagged CRITICAL. Results are shown
+  **one card per device**, with its maker, type and software. The **Update now**
+  button downloads the vulnerability data, which needs internet access.
+  A scan starts **only when you click "Scan now"**:
+  1. Enter the addresses and an approval/ticket number.
+  2. Tick "I confirm I am authorized".
+  3. Click **Scan now** and confirm in the popup.
+
+  No addresses are configured anywhere. The console detects the network it is
+  connected to and pre-fills it, and the network appears as a chip you can
+  click. You can also type any private network (10.x, 172.16–31.x, 192.168.x).
+  Public internet addresses are refused unless an administrator allows them
+  with `SCAN_ALLOWED_SCOPES`. The same setting can also *narrow* scanning to
+  specific ranges. Ranges bigger than a /16 are refused, which guards against typos.
+  Addresses that never answer are skipped after a few tries, so a whole /24 takes
+  a few minutes. A progress bar shows how many addresses have been checked.
+  The results list each problem
+  with **How to fix** advice and a downloadable report. Previous scans are kept
+  in a history table, and every scan is written to an audit log. The
+  confirmation box clears after each scan, so every scan needs a fresh confirmation.
+- **Help**: what the severity colors mean and what to do on a High or Critical alert.
+
+The lab console runs without a login on localhost only. Real deployments
+require `DASHBOARD_USER` and `DASHBOARD_PASSWORD_HASH`
+(`python monitor/app.py hash-password`) and should use TLS. The JSON feed is
+at `/api/alerts`.
+
+On a production **sensor** the Scan tab is disabled (`SCAN_ENABLED=0`),
+because the sensor must never send traffic. To scan, run `console/` on a
+separate assessment host. See [scanner/README.md](scanner/README.md).
 
 ## Using it on a real network (authorized use only)
 
@@ -210,7 +256,9 @@ CI (`.github/workflows/ci.yml`) runs the tests and validates both compose files.
 docker-compose.yml          lab: plc, hmi, monitor, canary, attacker (opt-in)
 config/site.example.toml    site configuration for real deployments
 shared/                     ics_config (lab), site_config, modbus parser, alerts, notify, scope
-monitor/                    detector (capture), engine (rules), baseline, dashboard, report
+monitor/                    detector (capture), engine (rules), baseline, report,
+                            app.py + ui/ (web console), scan_runner.py (Scan now button)
+console/                    image for the web console with the scanner built in
 honeypot/                   canary decoy
 sensor/                     production stack: Zeek, Suricata + ICS rules, eve bridge, pcap
 scanner/                    scoped assessment: discover, assess, CVE feed, inventory

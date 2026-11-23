@@ -1,0 +1,11 @@
+# Asset inventory for the Docker lab, used by the console's scans.
+# The canary (172.28.0.40) is deliberately NOT listed, so a scan shows how
+# unknown devices are flagged.
+
+[[assets]]
+ip = "172.28.0.10"
+name = "Lab PLC (13.8 kV bus)"
+
+[[assets]]
+ip = "172.28.0.20"
+name = "Lab HMI"

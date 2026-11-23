@@ -1,0 +1,240 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="csrf-token" content="{{ csrf }}">
+  <title>ICS Security Console</title>
+  <link rel="stylesheet" href="/ui/app.css">
+  <script src="/ui/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="22" height="22"><path d="M12 2 4 5v6c0 5 3.4 9.4 8 11 4.6-1.6 8-6 8-11V5l-8-3Z" fill="currentColor"/></svg>
+      </div>
+      <div>
+        <h1>ICS Security Console</h1>
+        <p class="site">{{ site }}</p>
+      </div>
+    </div>
+    <div class="status">
+      <span class="pill" id="pill-baseline" title="Sensor status">Connecting…</span>
+      <span class="pill muted" id="pill-updated">—</span>
+    </div>
+  </header>
+
+  <nav class="tabs" role="tablist" aria-label="Sections">
+    <button class="tab active" role="tab" aria-selected="true" data-tab="alerts">
+      Alerts <span class="badge" id="tab-alert-count" hidden></span>
+    </button>
+    <button class="tab" role="tab" aria-selected="false" data-tab="scan">Scan network</button>
+    <button class="tab" role="tab" aria-selected="false" data-tab="help">Help</button>
+  </nav>
+
+  <main>
+    <!-- ============================== ALERTS ============================== -->
+    <section class="panel" id="panel-alerts" role="tabpanel">
+      <div class="cards" id="sev-cards">
+        <button class="stat active" data-sev="">
+          <span class="stat-label">All alerts</span><span class="stat-num" id="n-all">0</span>
+        </button>
+        <button class="stat sev-CRITICAL" data-sev="CRITICAL">
+          <span class="stat-label">Critical</span><span class="stat-num" id="n-CRITICAL">0</span>
+          <span class="stat-hint">Act now</span>
+        </button>
+        <button class="stat sev-HIGH" data-sev="HIGH">
+          <span class="stat-label">High</span><span class="stat-num" id="n-HIGH">0</span>
+          <span class="stat-hint">Investigate today</span>
+        </button>
+        <button class="stat sev-MEDIUM" data-sev="MEDIUM">
+          <span class="stat-label">Medium</span><span class="stat-num" id="n-MEDIUM">0</span>
+          <span class="stat-hint">Review</span>
+        </button>
+        <button class="stat sev-LOW" data-sev="LOW">
+          <span class="stat-label">Low / info</span><span class="stat-num" id="n-LOW">0</span>
+          <span class="stat-hint">For the record</span>
+        </button>
+      </div>
+
+      <div class="toolbar">
+        <input type="search" id="search" placeholder="Search by IP address, alert or text…" aria-label="Search alerts">
+        <select id="type-filter" aria-label="Filter by alert type">
+          <option value="">All alert types</option>
+        </select>
+        <label class="switch"><input type="checkbox" id="live" checked><span>Live updates</span></label>
+      </div>
+
+      <p class="hint" id="list-caption"></p>
+      <div id="alert-list" class="alert-list" aria-live="polite"></div>
+      <div id="alert-empty" class="empty" hidden>
+        <div class="empty-icon" aria-hidden="true">✓</div>
+        <h3 id="empty-title">All quiet</h3>
+        <p id="empty-text">No alerts. The sensor is watching and will show anything suspicious here.</p>
+      </div>
+      <button id="more" class="secondary" hidden>Show more</button>
+    </section>
+
+    <!-- ============================== SCAN ============================== -->
+    <section class="panel" id="panel-scan" role="tabpanel" hidden>
+      <div id="scan-disabled" class="notice" hidden></div>
+
+      <div id="scan-area" hidden>
+        <div class="grid2">
+          <form id="scan-form" class="card" autocomplete="off" novalidate>
+            <h2>Start a scan</h2>
+            <p class="muted">The scanner checks devices for weaknesses. It only <strong>reads</strong>, never changes anything, and nothing runs until you press <strong>Scan now</strong> and confirm.</p>
+
+            <label class="field">
+              <span class="field-label">1. What should be scanned?</span>
+              <input id="scope" required placeholder="e.g. 10.20.30.0/24 or 10.20.30.5, 10.20.30.6">
+              <span class="field-help">A whole network (e.g. 192.168.1.0/24) or single addresses, separated by commas.</span>
+            </label>
+            <div class="detected" id="detected-wrap" hidden>
+              <span class="field-help">This computer is connected to:</span>
+              <span id="detected-chips"></span>
+            </div>
+            <p class="field-help">Allowed: <span id="allowed"></span></p>
+
+            <label class="field">
+              <span class="field-label">2. Approval / ticket number</span>
+              <input id="ticket" required maxlength="64" placeholder="e.g. CHG-1234">
+              <span class="field-help">The change or approval record for this scan. It is saved with the results.</span>
+            </label>
+
+            <fieldset class="field">
+              <legend class="field-label">3. How thorough?</legend>
+              <label class="check"><input type="radio" name="profile" value="standard" checked>
+                <span><strong>Standard</strong> (recommended): finds every device, then checks about 50 common industrial and IT services on each.</span></label>
+              <label class="check"><input type="radio" name="profile" value="thorough">
+                <span><strong>Thorough</strong>: finds every device, then checks about 130 services, including on firewalled devices. Takes longer.</span></label>
+            </fieldset>
+
+            <fieldset class="field">
+              <legend class="field-label">4. Options</legend>
+              <label class="check"><input type="checkbox" id="gentle" checked>
+                <span><strong>Gentle mode</strong> (recommended for live plants): slower, fewer connections at once.</span></label>
+              <label class="check"><input type="checkbox" id="probe" checked>
+                <span><strong>Read device details</strong>: asks Modbus devices for make, model and firmware (read-only).</span></label>
+            </fieldset>
+
+            <label class="check confirm"><input type="checkbox" id="authorized">
+              <span>I confirm I am <strong>authorized</strong> to scan these addresses and that operations knows this scan is happening.</span></label>
+
+            <p class="form-error" id="form-error" role="alert" hidden></p>
+            <button type="button" id="scan-btn" class="primary big" disabled>
+              <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" stroke-width="2.5"/><path d="m20 20-4-4" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/></svg>
+              Scan now
+            </button>
+            <p class="field-help" id="btn-help">Fill in steps 1 and 2 and tick the confirmation box to enable the button.</p>
+          </form>
+
+          <div class="card" id="scan-status-card">
+            <h2>Current scan</h2>
+            <div id="scan-idle">
+              <p class="muted">No scan running. Results of your last scan appear below once it finishes.</p>
+              <p class="tip"><strong>Tip:</strong> your scan will also show up on the Alerts tab. That's the sensor and decoy doing their job of spotting scanners.</p>
+            </div>
+            <div id="scan-running" hidden>
+              <div class="run-head">
+                <span class="spinner" aria-hidden="true"></span>
+                <div>
+                  <div class="run-title" id="run-title">Scanning…</div>
+                  <div class="muted" id="run-sub"></div>
+                </div>
+              </div>
+              <div class="progress" id="progress"><div class="bar"></div></div>
+              <dl class="kv" id="run-kv"></dl>
+              <details><summary>Show scanner output</summary><pre id="run-log" class="log"></pre></details>
+              <button type="button" id="cancel-btn" class="danger">Stop scan</button>
+            </div>
+
+            <div class="vulndb" id="vulndb" hidden>
+              <h3>Vulnerability data</h3>
+              <p id="vulndb-text" class="muted"></p>
+              <div class="vulndb-running" id="vulndb-running" hidden>
+                <span class="spinner small" aria-hidden="true"></span>
+                <span id="vulndb-progress">Downloading…</span>
+              </div>
+              <p class="form-error" id="vulndb-error" role="alert" hidden></p>
+              <button type="button" class="secondary" id="vulndb-btn">Update now</button>
+              <p class="field-help">Downloads known vulnerabilities from NIST (NVD), the list of vulnerabilities attackers are actively using (CISA KEV) and network-card maker names (IEEE). Needs internet access; takes a few minutes. Without it, only the built-in checks are used.</p>
+            </div>
+          </div>
+        </div>
+
+        <div class="card" id="results-card" hidden>
+          <div class="results-head">
+            <div>
+              <h2 id="results-title">Scan results</h2>
+              <p class="muted" id="results-sub"></p>
+            </div>
+            <a class="button secondary" id="report-link" href="#" download>Download report</a>
+          </div>
+          <div class="cards small" id="result-cards"></div>
+          <p class="hint" id="devices-caption"></p>
+          <div id="findings"></div>
+        </div>
+
+        <div class="card">
+          <h2>Previous scans</h2>
+          <div class="table-wrap">
+            <table class="history">
+              <thead><tr><th>Started</th><th>Addresses</th><th>Ticket</th><th>By</th><th>Result</th><th></th></tr></thead>
+              <tbody id="history-body"></tbody>
+            </table>
+          </div>
+          <p class="muted" id="history-empty" hidden>No scans yet.</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================== HELP ============================== -->
+    <section class="panel" id="panel-help" role="tabpanel" hidden>
+      <div class="grid2">
+        <div class="card">
+          <h2>What the colours mean</h2>
+          <ul class="legend">
+            <li><span class="sev sev-CRITICAL">Critical</span> Something is attacking or disrupting the control system, or touched the decoy. Act now and call operations.</li>
+            <li><span class="sev sev-HIGH">High</span> Unauthorized commands, dangerous values, floods or unknown devices. Investigate today.</li>
+            <li><span class="sev sev-MEDIUM">Medium</span> Suspicious activity such as scanning or new connections. Review and confirm.</li>
+            <li><span class="sev sev-LOW">Low</span> / <span class="sev sev-INFO">Info</span> For the record. No action usually needed.</li>
+          </ul>
+        </div>
+        <div class="card">
+          <h2>When you see a High or Critical alert</h2>
+          <ol class="steps">
+            <li>Open the alert and read <em>What to do</em>.</li>
+            <li>Check whether approved work is happening on that device right now.</li>
+            <li>Call the operations lead before changing anything on a PLC, HMI or safety system.</li>
+            <li>Save evidence (packet captures, logs) before it rolls over.</li>
+            <li>Follow <em>docs/INCIDENT_RESPONSE.md</em>.</li>
+          </ol>
+        </div>
+        <div class="card">
+          <h2>How the sensor works</h2>
+          <p>The sensor only <strong>listens</strong> to network traffic and never sends any. First it <strong>learns</strong> what normal looks like, then it alerts on anything new or dangerous. The status badge at the top shows whether it is still learning or already watching.</p>
+        </div>
+        <div class="card">
+          <h2>About scanning</h2>
+          <p>Scanning actively connects to devices, so it needs approval and should run in an agreed window with operations watching. Old PLCs can be fragile, so keep <strong>Gentle mode</strong> on for live plants. Scans can only target the networks this console is configured to allow.</p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <dialog id="confirm-dialog" aria-labelledby="confirm-title">
+    <h2 id="confirm-title">Start this scan?</h2>
+    <p>The scanner will connect to devices on:</p>
+    <p class="confirm-scope" id="confirm-scope"></p>
+    <ul class="confirm-list" id="confirm-list"></ul>
+    <div class="dialog-actions">
+      <button type="button" class="secondary" id="confirm-no">Cancel</button>
+      <button type="button" class="primary" id="confirm-yes">Yes, start scan</button>
+    </div>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" hidden></div>
+</body>
+</html>

@@ -1,0 +1,720 @@
+"use strict";
+// ICS Security Console front end.
+// All data is inserted with textContent / DOM nodes (never innerHTML), because
+// alert details and scan findings can contain attacker-controlled text.
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const CSRF = document.querySelector('meta[name="csrf-token"]').content;
+  const SEV_RANK = { CRITICAL: 0, HIGH: 1, MEDIUM: 2, LOW: 3, INFO: 4 };
+  const PAGE = 50;
+
+  let meta = null;
+  let alerts = [];
+  let sevFilter = "";
+  let typeFilter = "";
+  let query = "";
+  let shown = PAGE;
+  let alertTimer = null;
+  let scanTimer = null;
+  let scanRunning = false;
+  let watchScanId = null;
+  const knownTypes = new Set();
+
+  // ------------------------------------------------------------ helpers
+  function el(tag, attrs = {}, ...children) {
+    const node = document.createElement(tag);
+    for (const [key, value] of Object.entries(attrs)) {
+      if (value === undefined || value === null || value === false) continue;
+      if (key === "class") node.className = value;
+      else if (key === "text") node.textContent = value;
+      else node.setAttribute(key, value);
+    }
+    for (const child of children) if (child != null) node.append(child);
+    return node;
+  }
+
+  async function api(path, options = {}) {
+    const opts = { ...options, credentials: "same-origin", headers: { Accept: "application/json" } };
+    if (opts.method === "POST") {
+      opts.headers["Content-Type"] = "application/json";
+      opts.headers["X-CSRF-Token"] = CSRF;
+    }
+    const resp = await fetch(path, opts);
+    let data = null;
+    try { data = await resp.json(); } catch (_) { /* not JSON */ }
+    if (!resp.ok) throw new Error((data && data.error) || `Request failed (${resp.status})`);
+    return data;
+  }
+
+  function toast(message) {
+    const t = $("toast");
+    t.textContent = message;
+    t.hidden = false;
+    clearTimeout(toast.timer);
+    toast.timer = setTimeout(() => { t.hidden = true; }, 4000);
+  }
+
+  function timeAgo(iso) {
+    const t = Date.parse(iso);
+    if (Number.isNaN(t)) return iso || "";
+    const s = Math.round((Date.now() - t) / 1000);
+    if (s < 45) return "just now";
+    if (s < 90) return "1 min ago";
+    const m = Math.round(s / 60);
+    if (m < 60) return `${m} min ago`;
+    const h = Math.round(m / 60);
+    if (h < 24) return `${h} h ago`;
+    const d = Math.round(h / 24);
+    return d === 1 ? "yesterday" : `${d} days ago`;
+  }
+
+  function localTime(iso) {
+    const t = Date.parse(iso);
+    return Number.isNaN(t) ? (iso || "") : new Date(t).toLocaleString();
+  }
+
+  function fmtDuration(secs) {
+    if (secs < 60) return `${secs} s`;
+    return `${Math.floor(secs / 60)} min ${secs % 60} s`;
+  }
+
+  const sevNorm = (s) => (s in SEV_RANK ? s : "INFO");
+  const titleCase = (s) => s.charAt(0) + s.slice(1).toLowerCase();
+
+  function info(type) {
+    const known = meta && meta.alert_info && meta.alert_info[type];
+    if (known) return known;
+    const pretty = String(type || "Alert").replaceAll("_", " ").toLowerCase();
+    return { title: pretty.charAt(0).toUpperCase() + pretty.slice(1), meaning: "", action: "" };
+  }
+
+  const STATUS_TEXT = { running: "Running", done: "Finished", failed: "Failed", cancelled: "Stopped", timed_out: "Timed out" };
+  const statusText = (s) => STATUS_TEXT[s] || s;
+
+  // --------------------------------------------------------------- tabs
+  function showTab(name) {
+    document.querySelectorAll(".tab").forEach((b) => {
+      const on = b.dataset.tab === name;
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-selected", String(on));
+    });
+    for (const panel of ["alerts", "scan", "help"]) $(`panel-${panel}`).hidden = panel !== name;
+    if (name === "scan" && meta && meta.scan.enabled) {
+      pollScan();
+      // Show the latest finished scan straight away instead of an empty page.
+      loadHistory().then((rows) => {
+        if (rows && rows.length && $("results-card").hidden && rows[0].status !== "running") {
+          showResults(rows[0].id, false);
+        }
+      });
+    }
+    try { history.replaceState(null, "", `#${name}`); } catch (_) { /* ignore */ }
+    try { localStorage.setItem("ics-tab", name); } catch (_) { /* storage unavailable */ }
+  }
+
+  // ------------------------------------------------------------- alerts
+  async function loadAlerts() {
+    try {
+      const data = await api("/api/alerts?limit=2000");
+      alerts = data.alerts || [];
+      updateStatus(data.baseline);
+      updateCounts(data);
+      updateTypes();
+      renderAlerts();
+      $("pill-updated").textContent = `Updated ${new Date().toLocaleTimeString()}`;
+    } catch (_) {
+      const pill = $("pill-baseline");
+      pill.textContent = "Connection lost, retrying";
+      pill.className = "pill bad";
+    }
+  }
+
+  function updateStatus(baseline) {
+    const pill = $("pill-baseline");
+    if (!baseline) {
+      pill.textContent = "Monitoring";
+      pill.className = "pill ok";
+    } else if (baseline.mode === "enforcing") {
+      pill.textContent = `Watching: ${baseline.devices} known devices`;
+      pill.className = "pill ok";
+      pill.title = "The sensor has learned normal traffic and alerts on anything new.";
+    } else if (baseline.mode === "learning") {
+      pill.textContent = "Learning normal traffic";
+      pill.className = "pill warn";
+      pill.title = "The sensor is recording normal traffic. Rule-based alerts still work.";
+    } else {
+      pill.textContent = "Sensor status unknown";
+      pill.className = "pill warn";
+    }
+  }
+
+  function updateCounts(data) {
+    const bs = data.by_severity || {};
+    $("n-all").textContent = data.total || 0;
+    for (const s of ["CRITICAL", "HIGH", "MEDIUM"]) $(`n-${s}`).textContent = bs[s] || 0;
+    $("n-LOW").textContent = (bs.LOW || 0) + (bs.INFO || 0);
+    const urgent = (bs.CRITICAL || 0) + (bs.HIGH || 0);
+    const badge = $("tab-alert-count");
+    badge.hidden = !urgent;
+    badge.textContent = urgent;
+    document.title = urgent ? `(${urgent}) ICS Security Console` : "ICS Security Console";
+  }
+
+  function updateTypes() {
+    const select = $("type-filter");
+    for (const a of alerts) {
+      if (a.alert_type && !knownTypes.has(a.alert_type)) {
+        knownTypes.add(a.alert_type);
+        select.append(el("option", { value: a.alert_type, text: info(a.alert_type).title }));
+      }
+    }
+  }
+
+  function matches(a) {
+    const sev = sevNorm(a.severity);
+    if (sevFilter === "LOW" ? !(sev === "LOW" || sev === "INFO") : (sevFilter && sev !== sevFilter)) return false;
+    if (typeFilter && a.alert_type !== typeFilter) return false;
+    if (query) {
+      const hay = [a.alert_type, info(a.alert_type).title, a.source_ip, a.dest_ip, a.asset,
+        a.details, a.sensor, a.attack && a.attack.id].join(" ").toLowerCase();
+      if (!hay.includes(query)) return false;
+    }
+    return true;
+  }
+
+  const GROUP_WINDOW_MS = 10 * 60 * 1000;
+
+  // Collapse repeats (same type, source, target and severity within 10 minutes)
+  // into one card, so a single scan touching 7 decoy ports reads as one event.
+  function groupAlerts(items) {
+    const groups = [];
+    const open = new Map();
+    for (const a of items) { // newest first
+      const key = [a.alert_type, a.source_ip, a.dest_ip, a.severity].join("|");
+      const t = Date.parse(a.timestamp);
+      const g = open.get(key);
+      if (g && !Number.isNaN(t) && g.oldestMs - t <= GROUP_WINDOW_MS) {
+        g.items.push(a);
+        g.oldestMs = t;
+        continue;
+      }
+      const group = { key, items: [a], oldestMs: t };
+      groups.push(group);
+      open.set(key, group);
+    }
+    for (const g of groups) g.id = `${g.key}|${g.items[g.items.length - 1].timestamp}`;
+    return groups;
+  }
+
+  function renderAlerts() {
+    const list = $("alert-list");
+    const open = new Set([...list.querySelectorAll("details[open]")].map((d) => d.dataset.key));
+    const items = alerts.filter(matches);
+    const groups = groupAlerts(items);
+    list.replaceChildren(...groups.slice(0, shown).map((g) => alertCard(g, open)));
+    $("more").hidden = groups.length <= shown;
+
+    const filtered = Boolean(sevFilter || typeFilter || query);
+    const grouped = groups.length < items.length ? ` (${items.length} alerts, repeats grouped)` : "";
+    $("list-caption").textContent = !items.length ? "" : filtered
+      ? `${groups.length} matching event${groups.length === 1 ? "" : "s"}${grouped}, newest first.`
+      : `Newest first${grouped}. Click an alert to see what it means and what to do.`;
+    $("alert-empty").hidden = items.length > 0;
+    if (!items.length) {
+      $("empty-title").textContent = filtered ? "No matching alerts" : "All quiet";
+      $("empty-text").textContent = filtered
+        ? "Try another filter or clear the search box."
+        : "No alerts. The sensor is watching and will show anything suspicious here.";
+    }
+  }
+
+  function alertCard(group, open) {
+    const a = group.items[0]; // newest
+    const count = group.items.length;
+    const sev = sevNorm(a.severity);
+    const i = info(a.alert_type);
+    const card = el("details", { class: `alert sev-${sev}` });
+    card.dataset.key = group.id;
+    if (open.has(group.id)) card.open = true;
+
+    const target = a.asset && a.asset !== a.dest_ip ? `${a.dest_ip} (${a.asset})` : a.dest_ip;
+    let sub = a.source_ip && a.source_ip !== "-" ? `From ${a.source_ip} to ${target}` : (a.details || "");
+    if (count > 1) sub += `  ·  happened ${count} times`;
+    card.append(el("summary", {},
+      el("span", { class: `sev sev-${sev}`, text: titleCase(sev) }),
+      el("span", { class: "alert-title" }, i.title, count > 1 ? el("span", { class: "repeat", text: `×${count}` }) : null),
+      el("span", { class: "alert-time", title: localTime(a.timestamp), text: timeAgo(a.timestamp) }),
+      el("span", { class: "alert-sub", text: sub })));
+
+    const body = el("div", { class: "alert-body" });
+    const explain = el("div", { class: "explain" });
+    if (i.meaning) explain.append(el("div", {}, el("h4", { text: "What it means" }), el("p", { text: i.meaning })));
+    if (i.action) explain.append(el("div", { class: "todo" }, el("h4", { text: "What to do" }), el("p", { text: i.action })));
+    body.append(explain);
+
+    const kv = el("dl", { class: "kv" });
+    const add = (label, value, mono) => {
+      if (value === undefined || value === null || value === "") return;
+      kv.append(el("dt", { text: label }), el("dd", { class: mono ? "mono" : "", text: String(value) }));
+    };
+    if (count > 1) {
+      add("When", `${localTime(group.items[count - 1].timestamp)} to ${localTime(a.timestamp)}`);
+    } else {
+      add("When", localTime(a.timestamp));
+      add("Details", a.details);
+    }
+    if (a.source_ip !== "-") add("Source", a.source_ip, true);
+    if (a.dest_ip !== "-") add("Target", target, true);
+    if (a.attack) add("Attack technique", `${a.attack.id} ${a.attack.name || ""} (MITRE ATT&CK for ICS)`);
+    add("Sensor", a.sensor);
+    add("Alert code", a.alert_type, true);
+    body.append(kv);
+    if (count > 1) {
+      const shownItems = group.items.slice(0, 25);
+      const occ = el("ol", { class: "occurrences" }, ...shownItems.map((x) =>
+        el("li", {}, el("span", { class: "occ-time", text: new Date(Date.parse(x.timestamp)).toLocaleTimeString() }),
+          document.createTextNode(` ${x.details || ""}`))));
+      body.append(el("h4", { class: "occ-title", text: `All ${count} occurrences` }), occ);
+      if (count > shownItems.length) body.append(el("p", { class: "muted", text: `…and ${count - shownItems.length} more` }));
+    }
+    card.append(body);
+    return card;
+  }
+
+  function scheduleAlerts() {
+    clearInterval(alertTimer);
+    alertTimer = setInterval(() => { if ($("live").checked) loadAlerts(); }, 5000);
+  }
+
+  // --------------------------------------------------------------- scan
+  function setupScan() {
+    const s = meta.scan;
+    if (!s.enabled) {
+      $("scan-disabled").textContent = s.reason || "Scanning is turned off on this console.";
+      $("scan-disabled").hidden = false;
+      $("scan-area").hidden = true;
+      return;
+    }
+    $("scan-area").hidden = false;
+    $("allowed").textContent = s.allowed_scopes;
+    if (!$("scope").value) $("scope").value = s.default_scope || "";
+    const nets = s.detected_networks || [];
+    $("detected-wrap").hidden = nets.length === 0;
+    $("detected-chips").replaceChildren(...nets.map((net) => {
+      const chip = el("button", { type: "button", class: "chip", title: "Scan this whole network", text: net });
+      chip.addEventListener("click", () => { $("scope").value = net; validateForm(); $("ticket").focus(); });
+      return chip;
+    }));
+    ["scope", "ticket"].forEach((id) => $(id).addEventListener("input", validateForm));
+    $("authorized").addEventListener("change", validateForm);
+    $("scan-btn").addEventListener("click", openConfirm);
+    $("confirm-no").addEventListener("click", () => $("confirm-dialog").close());
+    $("confirm-yes").addEventListener("click", startScan);
+    $("cancel-btn").addEventListener("click", cancelScan);
+    validateForm();
+    if (s.vulndb) {
+      $("vulndb").hidden = false;
+      $("vulndb-btn").addEventListener("click", updateVulnDb);
+      loadVulnDb();
+    }
+  }
+
+  // ------------------------------------------------- vulnerability data
+  let vulnTimer = null;
+
+  function fmtCount(n) { return Number(n || 0).toLocaleString(); }
+
+  async function loadVulnDb() {
+    clearTimeout(vulnTimer);
+    let st;
+    try { st = await api("/api/vulndb"); } catch (_) { return; }
+    const job = st.job;
+    const running = Boolean(job && job.status === "running");
+    $("vulndb-running").hidden = !running;
+    $("vulndb-btn").disabled = running;
+    $("vulndb-btn").textContent = st.exists ? "Update now" : "Download now";
+    if (st.exists && st.generated) {
+      $("vulndb-text").textContent = `Updated ${timeAgo(st.generated)}: ${fmtCount(st.cves)} known vulnerabilities, `
+        + `${fmtCount(st.kev)} actively exploited (CISA KEV)` + (st.oui ? `, ${fmtCount(st.oui)} device makers.` : ".");
+    } else {
+      $("vulndb-text").textContent = "Not downloaded yet. Scans use the built-in checks only until you download it.";
+    }
+    const err = $("vulndb-error");
+    err.hidden = !(job && job.status === "failed");
+    if (job && job.status === "failed") err.textContent = job.error || "The download failed.";
+    if (running) {
+      const last = [...(st.log || [])].reverse().find((l) => /NVD query|Downloading/.test(l)) || "";
+      const m = /NVD query (\d+)\/(\d+)/.exec(last);
+      $("vulndb-progress").textContent = m ? `Downloading vulnerability data: ${m[1]} of ${m[2]} products`
+        : last.includes("Known Exploited") ? "Downloading the actively-exploited list"
+          : last.includes("OUI") ? "Downloading device maker names" : "Starting download";
+      vulnTimer = setTimeout(loadVulnDb, 3000);
+    } else if (job && job.status === "done" && loadVulnDb.wasRunning) {
+      toast("Vulnerability data updated");
+    }
+    loadVulnDb.wasRunning = running;
+  }
+
+  async function updateVulnDb() {
+    $("vulndb-error").hidden = true;
+    try {
+      await api("/api/vulndb/update", { method: "POST" });
+      loadVulnDb.wasRunning = true;
+      loadVulnDb();
+    } catch (err) {
+      $("vulndb-error").textContent = err.message;
+      $("vulndb-error").hidden = false;
+    }
+  }
+
+  function validateForm() {
+    const ready = Boolean($("scope").value.trim() && $("ticket").value.trim() && $("authorized").checked);
+    $("scan-btn").disabled = !ready || scanRunning;
+    $("btn-help").textContent = scanRunning
+      ? "A scan is already running. Wait for it to finish or stop it."
+      : ready
+        ? "Ready. You will be asked to confirm before anything starts."
+        : "Fill in steps 1 and 2 and tick the confirmation box to enable the button.";
+  }
+
+  const profileValue = () => {
+    const picked = document.querySelector('input[name="profile"]:checked');
+    return picked ? picked.value : "standard";
+  };
+
+  function openConfirm() {
+    $("form-error").hidden = true;
+    $("confirm-scope").textContent = $("scope").value.trim();
+    const lines = [
+      `Approval / ticket: ${$("ticket").value.trim()}`,
+      profileValue() === "thorough"
+        ? "Thorough: every device, about 130 services each (takes longer)"
+        : "Standard: every device, about 50 common services each",
+      $("gentle").checked ? "Gentle mode: slower and lighter on devices" : "Normal speed (gentle mode is off)",
+      $("probe").checked ? "Reads device make, model and firmware (read-only)" : "Only checks which services are open",
+      "Nothing on any device will be changed",
+    ];
+    $("confirm-list").replaceChildren(...lines.map((t) => el("li", { text: t })));
+    $("confirm-dialog").showModal();
+    $("confirm-no").focus();
+  }
+
+  async function startScan() {
+    $("confirm-dialog").close();
+    $("scan-btn").disabled = true;
+    try {
+      const started = await api("/api/scan", {
+        method: "POST",
+        body: JSON.stringify({
+          scope: $("scope").value,
+          ticket: $("ticket").value,
+          authorized: $("authorized").checked,
+          gentle: $("gentle").checked,
+          modbus_probe: $("probe").checked,
+          profile: profileValue(),
+        }),
+      });
+      $("authorized").checked = false; // every scan needs a fresh confirmation
+      watchScanId = started.id;
+      $("results-card").hidden = true;
+      toast("Scan started");
+      pollScan();
+    } catch (err) {
+      $("form-error").textContent = err.message;
+      $("form-error").hidden = false;
+      validateForm();
+    }
+  }
+
+  async function cancelScan() {
+    if (!window.confirm("Stop the running scan?")) return;
+    try {
+      await api("/api/scan/cancel", { method: "POST" });
+      toast("Stopping scan");
+    } catch (err) {
+      toast(err.message);
+    }
+  }
+
+  // Reads the scanner's "Progress: done/total" lines.
+  function progressOf(log) {
+    for (let i = (log || []).length - 1; i >= 0; i--) {
+      const m = /Progress: (\d+)\/(\d+)/.exec(log[i]);
+      if (m) return { done: Number(m[1]), total: Number(m[2]) };
+    }
+    return null;
+  }
+
+  function stageText(log, progress) {
+    const text = (log || []).join("\n");
+    if (text.includes("Discovery complete")) return "Checking for vulnerabilities";
+    let stage = "";
+    for (let i = (log || []).length - 1; i >= 0; i--) {
+      if (log[i].includes("Stage: ")) { stage = log[i]; break; }
+    }
+    if (stage.includes("Checking services")) {
+      return progress ? `Examining devices: ${progress.done} of ${progress.total}` : "Examining devices";
+    }
+    if (stage.includes("Finding devices")) {
+      return progress ? `Finding devices: ${progress.done} of ${progress.total} addresses checked` : "Finding devices";
+    }
+    return "Starting";
+  }
+
+  async function pollScan() {
+    clearTimeout(scanTimer);
+    let st;
+    try {
+      st = await api("/api/scan/status");
+    } catch (_) {
+      scanTimer = setTimeout(pollScan, 3000);
+      return;
+    }
+    scanRunning = st.status === "running";
+    renderRunning(st);
+    validateForm();
+    if (scanRunning) {
+      if (!watchScanId) watchScanId = st.id; // page reloaded mid-scan
+      scanTimer = setTimeout(pollScan, 1500);
+      return;
+    }
+    if (watchScanId && st.id === watchScanId) {
+      watchScanId = null;
+      toast(st.status === "done" ? "Scan finished" : `Scan ${statusText(st.status).toLowerCase()}`);
+      await showResults(st.id);
+    }
+    loadHistory();
+  }
+
+  function renderRunning(st) {
+    const running = st.status === "running";
+    $("scan-idle").hidden = running;
+    $("scan-running").hidden = !running;
+    if (!running) return;
+    const progress = progressOf(st.log);
+    $("run-title").textContent = `${stageText(st.log, progress)}…`;
+    const bar = $("progress");
+    if (progress && progress.total) {
+      bar.classList.add("determinate");
+      bar.firstElementChild.style.width = `${Math.round((100 * progress.done) / progress.total)}%`;
+    } else {
+      bar.classList.remove("determinate");
+      bar.firstElementChild.style.width = "";
+    }
+    const secs = Math.max(0, Math.round((Date.now() - Date.parse(st.started)) / 1000));
+    $("run-sub").textContent = `Running for ${fmtDuration(secs)}`;
+    const kv = $("run-kv");
+    kv.replaceChildren();
+    for (const [k, v] of [["Addresses", `${st.scope} (${st.addresses} total)`], ["Ticket", st.ticket],
+      ["Started by", st.operator], ["Mode", st.gentle ? "Gentle" : "Normal"]]) {
+      kv.append(el("dt", { text: k }), el("dd", { text: String(v) }));
+    }
+    const log = $("run-log");
+    const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 24;
+    log.textContent = (st.log || []).join("\n");
+    if (atBottom) log.scrollTop = log.scrollHeight;
+  }
+
+  async function showResults(id, scroll = true) {
+    let res;
+    try {
+      res = await api(`/api/scan/${encodeURIComponent(id)}`);
+    } catch (err) {
+      toast(err.message);
+      return;
+    }
+    const s = res.scan;
+    const findings = res.findings || [];
+    $("results-card").hidden = false;
+    $("results-title").textContent = s.status === "done" ? "Scan results" : `Scan ${statusText(s.status).toLowerCase()}`;
+    $("results-sub").textContent = `${localTime(s.started)}  ·  ${s.scope}  ·  ticket ${s.ticket}  ·  by ${s.operator}`;
+    const link = $("report-link");
+    link.href = `/api/scan/${encodeURIComponent(id)}/report`;
+    link.hidden = s.status !== "done";
+
+    // Older scans have no device summaries: build minimal ones from the findings.
+    const devices = res.devices || [...new Set(findings.map((f) => f.host))].map((ip) => ({ ip, services: [] }));
+    const problems = findings.filter((f) => f.severity !== "INFO");
+    const counts = {};
+    for (const f of problems) counts[f.severity] = (counts[f.severity] || 0) + 1;
+    const cards = [["Devices found", devices.length, ""]]
+      .concat(["CRITICAL", "HIGH", "MEDIUM", "LOW"].map((sv) => [`${titleCase(sv)} problems`, counts[sv] || 0, sv]));
+    $("result-cards").replaceChildren(...cards.map(([label, n, sv]) =>
+      el("div", { class: `stat${sv ? ` sev-${sv}` : ""}` },
+        el("span", { class: "stat-label", text: label }),
+        el("span", { class: "stat-num", text: String(n) }))));
+
+    const box = $("findings");
+    box.replaceChildren();
+    if (s.status === "failed" && s.error) box.append(el("p", { class: "form-error", text: s.error }));
+    const withProblems = devices.filter((d) => problems.some((f) => f.host === d.ip)).length;
+    $("devices-caption").textContent = devices.length
+      ? `${devices.length} device${devices.length === 1 ? "" : "s"} found, ${withProblems} with problems. `
+        + "Most serious first; click a device to see its software and what to fix."
+      : "";
+    if (!devices.length) {
+      box.append(el("p", { class: "muted", text: s.status === "done"
+        ? "No devices responded inside the scanned addresses."
+        : "No results were recorded." }));
+    } else {
+      devices.forEach((d, i) => box.append(deviceCard(d, findings.filter((f) => f.host === d.ip), i)));
+    }
+    if (scroll) $("results-card").scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+
+  const FOUND_BY = { ping: "answered ping", tcp: "answered a connection", arp: "seen on the local network (ARP)" };
+
+  function deviceCard(d, deviceFindings, index) {
+    const problems = deviceFindings.filter((f) => f.severity !== "INFO")
+      .sort((a, b) => (SEV_RANK[a.severity] ?? 9) - (SEV_RANK[b.severity] ?? 9));
+    const worst = problems.length ? sevNorm(problems[0].severity) : null;
+    const card = el("details", { class: `device alert sev-${worst || "OK"}` });
+    if (worst === "CRITICAL" || (index === 0 && worst)) card.open = true;
+
+    const title = d.name || d.hostname || d.ip;
+    const sub = [title !== d.ip ? d.ip : null, d.type, d.vendor].filter(Boolean).join("  ·  ");
+    card.append(el("summary", {},
+      worst ? el("span", { class: `sev sev-${worst}`, text: titleCase(worst) })
+        : el("span", { class: "sev sev-OK", text: "No issues" }),
+      el("span", { class: "alert-title", text: title }),
+      el("span", { class: "alert-time", text: problems.length
+        ? `${problems.length} problem${problems.length === 1 ? "" : "s"}` : "" }),
+      el("span", { class: "alert-sub", text: sub || "Device" })));
+
+    const body = el("div", { class: "alert-body" });
+    const kv = el("dl", { class: "kv" });
+    const add = (label, value, mono) => {
+      if (value === undefined || value === null || value === "") return;
+      kv.append(el("dt", { text: label }), el("dd", { class: mono ? "mono" : "", text: String(value) }));
+    };
+    add("IP address", d.ip, true);
+    add("Name in inventory", d.name);
+    add("Network name", d.hostname);
+    add("MAC address", d.mac, true);
+    add("Network card maker", d.vendor);
+    add("Looks like", d.type);
+    if (d.found_by && d.found_by.length) add("Found because it", d.found_by.map((r) => FOUND_BY[r] || r).join(", "));
+    if (d.firewalled && !(d.services || []).length) add("Note", "No port answered: the device is firewalled or only allows other services.");
+    const identity = d.ics_identity || {};
+    if (Object.keys(identity).length) add("Controller identity", Object.entries(identity).map(([k, v]) => `${k}: ${v}`).join(", "));
+    body.append(kv);
+
+    if ((d.services || []).length) {
+      body.append(el("h4", { class: "occ-title", text: "Services and software found" }));
+      body.append(el("div", { class: "services" }, ...d.services.map((svc) =>
+        el("span", { class: "svc", title: svc.tls ? `Encryption: ${svc.tls}` : "" },
+          el("span", { class: "svc-port", text: String(svc.port) }),
+          document.createTextNode(` ${svc.product ? `${svc.product}${svc.version ? ` ${svc.version}` : ""}` : (svc.service || "")}`)))));
+    }
+
+    // Configuration/exposure problems in full; known vulnerabilities (CVEs) can
+    // run into the dozens, so show the most serious few and fold the rest.
+    const isVuln = (f) => f.category === "version";
+    const others = problems.filter((f) => !isVuln(f));
+    const vulns = problems.filter(isVuln).sort((a, b) =>
+      (SEV_RANK[a.severity] ?? 9) - (SEV_RANK[b.severity] ?? 9)
+      || Number(Boolean(b.evidence && b.evidence.kev)) - Number(Boolean(a.evidence && a.evidence.kev)));
+    if (!problems.length) {
+      body.append(el("h4", { class: "occ-title", text: "Problems" }));
+      body.append(el("p", { class: "muted", text: "No problems found on this device." }));
+    }
+    if (others.length) {
+      body.append(el("h4", { class: "occ-title", text: "Problems to fix (most serious first)" }));
+      others.forEach((f) => body.append(findingCard(f)));
+    }
+    if (vulns.length) {
+      const kevCount = vulns.filter((f) => f.evidence && f.evidence.kev).length;
+      body.append(el("h4", { class: "occ-title", text:
+        `Known vulnerabilities in its software: ${vulns.length}`
+        + (kevCount ? ` (${kevCount} actively exploited)` : "") }));
+      const SHOW = 5;
+      vulns.slice(0, SHOW).forEach((f) => body.append(findingCard(f)));
+      if (vulns.length > SHOW) {
+        const more = el("details", { class: "more-vulns" },
+          el("summary", { text: `Show ${vulns.length - SHOW} more known vulnerabilities` }));
+        vulns.slice(SHOW).forEach((f) => more.append(findingCard(f)));
+        body.append(more);
+      }
+    }
+    card.append(body);
+    return card;
+  }
+
+  function findingCard(f) {
+    const sev = sevNorm(f.severity);
+    const card = el("div", { class: "finding" },
+      el("div", { class: "finding-top" },
+        el("span", { class: `sev sev-${sev}`, text: titleCase(sev) }),
+        el("span", { class: "finding-title", text: f.title }),
+        el("span", { class: "finding-host mono", text: f.port ? `port ${f.port}` : "" })),
+      el("p", { text: f.detail }));
+    if (f.recommendation) {
+      const fix = el("p", { class: "fix" });
+      fix.append(el("strong", { text: "How to fix: " }), document.createTextNode(f.recommendation));
+      card.append(fix);
+    }
+    return card;
+  }
+
+  async function loadHistory() {
+    let rows;
+    try {
+      rows = await api("/api/scan/history");
+    } catch (_) {
+      return null;
+    }
+    $("history-body").replaceChildren(...rows.map((s) => {
+      const sum = s.summary || {};
+      const bs = sum.by_severity || {};
+      const urgent = (bs.CRITICAL || 0) + (bs.HIGH || 0);
+      const result = s.status === "done"
+        ? `${sum.findings || 0} findings${urgent ? `, ${urgent} high/critical` : ""}`
+        : statusText(s.status);
+      const view = el("button", { class: "secondary", type: "button", text: "View" });
+      view.addEventListener("click", () => showResults(s.id));
+      return el("tr", {},
+        el("td", { text: localTime(s.started) }),
+        el("td", { class: "wrap mono", text: s.scope }),
+        el("td", { text: s.ticket }),
+        el("td", { text: s.operator }),
+        el("td", { text: result }),
+        el("td", {}, s.status === "running" ? null : view));
+    }));
+    $("history-empty").hidden = rows.length > 0;
+    return rows;
+  }
+
+  // --------------------------------------------------------------- init
+  async function init() {
+    document.querySelectorAll(".tab").forEach((b) => b.addEventListener("click", () => showTab(b.dataset.tab)));
+    document.querySelectorAll("#sev-cards .stat").forEach((b) => b.addEventListener("click", () => {
+      sevFilter = b.dataset.sev;
+      document.querySelectorAll("#sev-cards .stat").forEach((x) => x.classList.toggle("active", x === b));
+      shown = PAGE;
+      renderAlerts();
+    }));
+    $("search").addEventListener("input", (e) => { query = e.target.value.trim().toLowerCase(); shown = PAGE; renderAlerts(); });
+    $("type-filter").addEventListener("change", (e) => { typeFilter = e.target.value; shown = PAGE; renderAlerts(); });
+    $("live").addEventListener("change", () => { if ($("live").checked) loadAlerts(); });
+    $("more").addEventListener("click", () => { shown += PAGE; renderAlerts(); });
+
+    try {
+      meta = await api("/api/meta");
+    } catch (err) {
+      toast(`Cannot reach the console: ${err.message}`);
+      return;
+    }
+    setupScan();
+    await loadAlerts();
+    scheduleAlerts();
+
+    let tab = location.hash.slice(1);
+    if (!tab) {
+      try { tab = localStorage.getItem("ics-tab") || "alerts"; } catch (_) { tab = "alerts"; }
+    }
+    showTab(["alerts", "scan", "help"].includes(tab) ? tab : "alerts");
+    if (meta.scan.enabled) pollScan(); // resume watching a scan started before a reload
+  }
+
+  init();
+})();
