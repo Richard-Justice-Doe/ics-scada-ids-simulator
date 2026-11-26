@@ -80,11 +80,12 @@ def _devices_markdown(devices: list[dict]) -> list[str]:
     lines = [
         "## Devices found",
         "",
-        "| Device | Type | Maker | Services (software) | Problems |",
+        "| Device | Type | Maker | Open ports (software) | Problems |",
         "| --- | --- | --- | --- | --- |",
     ]
     for d in devices:
-        name = " / ".join(x for x in (d.get("name"), d.get("hostname")) if x)
+        name = " / ".join(dict.fromkeys(x for x in (d.get("display_name"), d.get("name"), d.get("hostname"),
+                                                     d.get("netbios_name")) if x))
         label = f"{d['ip']}" + (f" ({name})" if name else "") + (f"<br>{d['mac']}" if d.get("mac") else "")
         services = ", ".join(
             f"{s['port']} {s.get('product') or s.get('service') or ''}{(' ' + s['version']) if s.get('version') else ''}".strip()

@@ -134,3 +134,33 @@ def test_build_cache_merges_queries():
     assert [c["id"] for c in cache["cves"]] == ["CVE-A", "CVE-cpe", "CVE-x"]
     assert cache["queries"]["cpes"] == ["cpe:2.3:o:v:p"]  # de-duplicated prefix
     assert "CVE-A" in cache["kev"]
+
+
+def test_download_retries_dropped_connections(monkeypatch):
+    import ssl
+    import urllib.error
+
+    from scanner import cve_feed
+    waits, calls = [], []
+
+    def flaky():
+        calls.append(1)
+        if len(calls) < 3:
+            raise urllib.error.URLError(ssl.SSLError("UNEXPECTED_EOF_WHILE_READING"))
+        return {"ok": True}
+
+    assert cve_feed._retrying(flaky, "https://services.nvd.nist.gov/x", sleep=waits.append) == {"ok": True}
+    assert len(calls) == 3 and waits == [5.0, 10.0]
+
+
+def test_download_gives_up_after_retries_and_skips_failed_product():
+    from scanner import cve_feed
+
+    def fetch_nvd(cpe_prefix=None, keyword=None, api_key=None):
+        if "openssh" in (cpe_prefix or ""):
+            raise OSError("connection reset")
+        return [{"id": "CVE-2024-0001"}]
+
+    cache = cve_feed.build_cache([], ["cpe:2.3:a:openbsd:openssh:*", "cpe:2.3:a:f5:nginx:*"],
+                                 fetch_nvd_fn=fetch_nvd, fetch_kev_fn=dict, sleep=lambda s: None)
+    assert [c["id"] for c in cache["cves"]] == ["CVE-2024-0001"]

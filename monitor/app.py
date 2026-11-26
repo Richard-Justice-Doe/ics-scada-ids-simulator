@@ -355,7 +355,7 @@ def build_scan_manager():
         inventory=os.environ.get("SCAN_INVENTORY"),
         cve_cache=os.environ.get("SCAN_CVE_CACHE", "/var/lib/ics-console/cve_cache.json"),
         ports=os.environ.get("SCAN_PORTS"),
-        max_seconds=float(os.environ.get("SCAN_MAX_SECONDS", "3600")),
+        max_seconds=float(os.environ.get("SCAN_MAX_SECONDS", "0")),
     )
 
 

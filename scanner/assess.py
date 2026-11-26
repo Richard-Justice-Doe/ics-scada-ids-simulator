@@ -17,7 +17,7 @@ from collections import Counter
 
 from scanner import cve_feed
 from scanner.discover import ICS_PORTS, Host
-from scanner.fingerprint import guess_type, mac_vendor
+from scanner.fingerprint import INDUSTRIAL_PORTS, guess_type, mac_vendor
 from scanner.findings import SEVERITY_ORDER, Finding
 from scanner.signatures import builtin_matches, match_cves
 
@@ -295,6 +295,39 @@ def assess(hosts: list[Host], *, cve_cache: dict | None = None, inventory: dict 
     return findings
 
 
+ROLE_NAMES = {"gateway": "Network gateway (router)", "self": "This scanner"}
+
+
+def _short_dns(name: str | None) -> str | None:
+    """'ics-plc.ics-lab' stays as is; drop only the generic '.local' / '.lan' suffixes."""
+    if not name:
+        return None
+    for suffix in (".local", ".lan", ".home", ".localdomain"):
+        if name.lower().endswith(suffix):
+            return name[: -len(suffix)]
+    return name
+
+
+def device_name(host: Host, inventory_name: str | None = None) -> tuple[str | None, str | None]:
+    """The best human-readable name for a device and where it came from."""
+    identity = (host.modbus or {}).get("identity") or {}
+    controller = " ".join(x for x in (identity.get("VendorName"), identity.get("ProductName")
+                                      or identity.get("ProductCode")) if x)
+    titles = [s.get("title") for _, s in sorted(host.services.items()) if s.get("title")]
+    for name, source in (
+        (inventory_name, "inventory"),
+        (_short_dns(host.hostname), "dns"),
+        (host.netbios_name, "netbios"),
+        (_short_dns(host.mdns_name), "mdns"),
+        (controller, "modbus"),
+        (titles[0] if titles else None, "web page"),
+        (ROLE_NAMES.get(host.role or ""), "role"),
+    ):
+        if name:
+            return name, source
+    return None, None
+
+
 def describe(hosts: list[Host], findings: list[Finding], *, cve_cache: dict | None = None,
              inventory: dict | None = None) -> list[dict]:
     """One summary per device for the console and report, worst first."""
@@ -308,19 +341,34 @@ def describe(hosts: list[Host], findings: list[Finding], *, cve_cache: dict | No
         counts = problems.get(host.ip, Counter())
         worst = min(counts, key=lambda s: SEVERITY_ORDER.get(s, 99)) if counts else None
         identity = (host.modbus or {}).get("identity") or {}
+        inventory_name = ((inventory or {}).get(host.ip) or {}).get("name")
+        display, source = device_name(host, inventory_name)
+        services = {p: {"service": n} for p, n in host.open_ports.items()}
+        services.update(host.services)
+        kind = guess_type(set(host.open_ports), host.services)
+        if host.role == "gateway" and not set(host.open_ports) & INDUSTRIAL_PORTS:
+            kind = "Network gateway (router)"
         devices.append({
             "ip": host.ip,
-            "name": ((inventory or {}).get(host.ip) or {}).get("name"),
+            "name": inventory_name,
+            "display_name": display,
+            "name_source": source,
             "hostname": host.hostname,
+            "netbios_name": host.netbios_name,
+            "mdns_name": host.mdns_name,
+            "role": host.role,
             "mac": host.mac,
             "vendor": mac_vendor(host.mac, oui),
-            "type": guess_type(set(host.open_ports), host.services),
+            "type": kind,
             "found_by": host.found_by,
             "firewalled": not host.answered,
+            "open_ports": sorted(host.open_ports),
+            "ports_checked": host.ports_checked,
             "services": [
-                {"port": p, "service": s.get("service"), "product": s.get("product"), "version": s.get("version"),
-                 "tls": s.get("tls")}
-                for p, s in sorted(host.services.items())
+                {"port": p, "service": s.get("service") or host.open_ports.get(p), "product": s.get("product"),
+                 "version": s.get("version"), "tls": s.get("tls"), "title": s.get("title"),
+                 "banner": host.banners.get(p)}
+                for p, s in sorted(services.items())
             ],
             "ics_identity": identity,
             "problems": dict(counts),

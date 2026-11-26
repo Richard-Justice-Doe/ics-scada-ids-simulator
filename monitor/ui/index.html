@@ -105,8 +105,10 @@
 
             <fieldset class="field">
               <legend class="field-label">3. How thorough?</legend>
-              <label class="check"><input type="radio" name="profile" value="standard" checked>
-                <span><strong>Standard</strong> (recommended): finds every device, then checks about 50 common industrial and IT services on each.</span></label>
+              <label class="check"><input type="radio" name="profile" value="all" checked>
+                <span><strong>All ports</strong>: finds every device, then checks every TCP port (1 to 65535) on each and names what it finds. A few minutes per network.</span></label>
+              <label class="check"><input type="radio" name="profile" value="standard">
+                <span><strong>Standard</strong> (quickest): finds every device, then checks about 50 common industrial and IT services on each.</span></label>
               <label class="check"><input type="radio" name="profile" value="thorough">
                 <span><strong>Thorough</strong>: finds every device, then checks about 130 services, including on firewalled devices. Takes longer.</span></label>
             </fieldset>
@@ -114,7 +116,7 @@
             <fieldset class="field">
               <legend class="field-label">4. Options</legend>
               <label class="check"><input type="checkbox" id="gentle" checked>
-                <span><strong>Gentle mode</strong> (recommended for live plants): slower, fewer connections at once.</span></label>
+                <span><strong>Gentle mode</strong> (recommended for live plants): fewer connections to each device at once.</span></label>
               <label class="check"><input type="checkbox" id="probe" checked>
                 <span><strong>Read device details</strong>: asks Modbus devices for make, model and firmware (read-only).</span></label>
             </fieldset>

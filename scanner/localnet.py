@@ -33,11 +33,11 @@ def _usable(ip: ipaddress.IPv4Address) -> bool:
     return not (ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast)
 
 
-def _linux_networks() -> list[ipaddress.IPv4Network]:
+def _linux_interfaces() -> list[ipaddress.IPv4Interface]:
     import fcntl  # Unix only
     import struct
 
-    networks: list[ipaddress.IPv4Network] = []
+    found: list[ipaddress.IPv4Interface] = []
     for _, name in socket.if_nameindex():
         if name.startswith(_SKIP_PREFIXES):
             continue
@@ -50,13 +50,13 @@ def _linux_networks() -> list[ipaddress.IPv4Network]:
                 continue  # interface has no IPv4 address
         if not _usable(ipaddress.ip_address(addr)):
             continue
-        net = ipaddress.ip_network(f"{addr}/{mask}", strict=False)
-        if net not in networks:
-            networks.append(net)
-    return networks
+        iface = ipaddress.ip_interface(f"{addr}/{mask}")
+        if iface not in found:
+            found.append(iface)
+    return found
 
 
-def _primary_guess() -> list[ipaddress.IPv4Network]:
+def _primary_guess() -> list[ipaddress.IPv4Interface]:
     # A UDP "connect" only picks a route; no packet is sent.
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
@@ -66,13 +66,44 @@ def _primary_guess() -> list[ipaddress.IPv4Network]:
         return []
     if not _usable(addr):
         return []
-    return [ipaddress.ip_network(f"{addr}/24", strict=False)]
+    return [ipaddress.ip_interface(f"{addr}/24")]
+
+
+def local_interfaces() -> list[ipaddress.IPv4Interface]:
+    """This machine's IPv4 addresses with their networks (best effort, may be empty)."""
+    try:
+        found = _linux_interfaces()
+    except (ImportError, OSError, AttributeError):
+        found = []
+    return found or _primary_guess()
 
 
 def local_networks() -> list[ipaddress.IPv4Network]:
     """IPv4 networks of this machine's real interfaces (best effort, may be empty)."""
+    nets: list[ipaddress.IPv4Network] = []
+    for iface in local_interfaces():
+        if iface.network not in nets:
+            nets.append(iface.network)
+    return nets
+
+
+def local_addresses() -> set[str]:
+    """This machine's own IPv4 addresses."""
+    return {str(iface.ip) for iface in local_interfaces()}
+
+
+def default_gateway(path: str = "/proc/net/route") -> str | None:
+    """The default router's address (Linux), or None."""
     try:
-        found = _linux_networks()
-    except (ImportError, OSError, AttributeError):
-        found = []
-    return found or _primary_guess()
+        with open(path, encoding="ascii", errors="replace") as handle:
+            lines = handle.read().splitlines()[1:]
+    except OSError:
+        return None
+    for line in lines:
+        parts = line.split()
+        if len(parts) >= 3 and parts[1] == "00000000":
+            try:
+                return socket.inet_ntoa(bytes.fromhex(parts[2])[::-1])
+            except (ValueError, OSError):
+                return None
+    return None

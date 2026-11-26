@@ -57,13 +57,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--allow-large-scope", action="store_true",
                    help="Permit a scope wider than /16 (guards against typos).")
     p.add_argument("--profile", choices=sorted(PROFILES), default="standard",
-                   help="standard: ~50 common industrial + IT services; thorough: ~130 services and every port "
-                        "on every device found (slower on firewalled devices).")
+                   help="standard: ~50 common industrial + IT services; thorough: ~130 services, also on "
+                        "firewalled devices; all: every TCP port 1-65535 on every device found.")
     p.add_argument("--ports", help="Comma-separated ports to check instead of the profile's list.")
     p.add_argument("--timeout", type=float, default=1.5, help="Per-connection timeout (s).")
-    p.add_argument("--workers", type=int, default=16, help="Max concurrent connections.")
-    p.add_argument("--host-delay", type=float, default=0.0,
-                   help="Delay between hosts (s); raise it for sensitive OT.")
+    p.add_argument("--workers", type=int, default=512, help="Max connections in flight overall.")
+    p.add_argument("--per-host", type=int, default=64,
+                   help="Max connections to one device at a time; lower it (e.g. 4-8) for fragile OT devices.")
     p.add_argument("--no-modbus-probe", action="store_true",
                    help="Skip read-only Modbus interrogation (port scan only).")
     p.add_argument("--probe-silent", action="store_true",
@@ -96,8 +96,20 @@ def _operator(explicit: str | None) -> str:
         return "unknown"
 
 
+def _raise_open_file_limit() -> None:
+    """Many connections at once need many sockets: lift the soft limit to the hard one."""
+    try:
+        import resource
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if hard == resource.RLIM_INFINITY or hard > soft:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (min(hard, 1 << 20), hard))
+    except (ImportError, ValueError, OSError):
+        pass  # Windows, or not permitted: the scanner backs off on its own
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    _raise_open_file_limit()
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO, format=LOG_FORMAT)
     print(BANNER, flush=True)
 
@@ -137,7 +149,7 @@ def main(argv: list[str] | None = None) -> int:
     logging.info("Authorized scope: %s (%d addresses) | ticket %s | operator %s",
                  scope, scope.size(), meta["ticket"], operator)
     _audit(args.audit_log, {"event": "scan_start", **meta, "scope": str(scope), "profile": args.profile,
-                            "ports": ports or PROFILES[args.profile],
+                            "ports": ports or (PROFILES[args.profile] if args.profile != "all" else "1-65535"),
                             "modbus_probe": not args.no_modbus_probe})
     started = time.monotonic()
     if not cache:
@@ -145,7 +157,7 @@ def main(argv: list[str] | None = None) -> int:
                      "(run `python -m scanner.cve_feed update --common --oui` for full CVE matching).")
 
     hosts = discover(scope, ports=ports, timeout=args.timeout, workers=args.workers,
-                     host_delay=args.host_delay, probe_modbus_devices=not args.no_modbus_probe,
+                     per_host=args.per_host, probe_modbus_devices=not args.no_modbus_probe,
                      skip_silent=not args.probe_silent, profile=args.profile)
     logging.info("Discovery complete: %d device(s) found", len(hosts))
 

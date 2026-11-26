@@ -15,7 +15,7 @@ audit log and report.
 | **Excluded hosts** (safety systems, fragile legacy devices) | |
 | Ports / checks | Default ICS + management ports / custom: |
 | Modbus read-only probe allowed? | Yes / No |
-| Rate settings | `--workers __ --timeout __ --host-delay __` |
+| Rate settings | `--workers __ --per-host __ --timeout __` |
 | Scan window (date, start and end, timezone) | |
 | Scanning host (IP, owner) | |
 | Rollback / stop contact during the scan | name, phone |

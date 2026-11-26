@@ -13,7 +13,8 @@ Server-side checks:
     Public internet addresses are refused unless an administrator lists them
     in SCAN_ALLOWED_SCOPES, which can also narrow scanning to specific ranges;
   * the user must tick "I am authorized" and give a ticket number;
-  * only one scan runs at a time, and each run has a time limit.
+  * only one scan runs at a time. There is no time limit unless an
+    administrator sets SCAN_MAX_SECONDS (a scan can always be stopped).
 """
 from __future__ import annotations
 
@@ -34,6 +35,7 @@ from shared.scope import MAX_HOSTS_DEFAULT, Scope, ScopeError
 TICKET_RE = re.compile(r"^[A-Za-z0-9._:/#-]{1,64}$")
 SCAN_ID_RE = re.compile(r"^\d{8}T\d{6}Z-[0-9a-f]{6}$")
 LOG_LINES = 400
+PROFILE_NAMES = ("all", "standard", "thorough")
 SEVERITY_ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4}
 
 
@@ -58,7 +60,7 @@ class ScanManager:
         inventory: str | None = None,
         cve_cache: str | None = None,
         ports: str | None = None,
-        max_seconds: float = 3600,
+        max_seconds: float = 0,
         python: str = sys.executable,
         detect=local_networks,
     ):
@@ -104,7 +106,7 @@ class ScanManager:
             "inventory": bool(self.inventory),
             "cve_cache": bool(self.cve_cache and os.path.exists(self.cve_cache)),
             "vulndb": self.vulndb is not None,
-            "profiles": ["standard", "thorough"],
+            "profiles": list(PROFILE_NAMES),
         }
 
     def _allowed(self, net) -> bool:
@@ -194,8 +196,8 @@ class ScanManager:
               gentle: bool = True, modbus_probe: bool = True, profile: str = "standard") -> dict:
         scope = self.validate(scope_text, ticket, authorized)
         ticket = ticket.strip()
-        if profile not in ("standard", "thorough"):
-            raise ScanError("Choose Standard or Thorough.")
+        if profile not in PROFILE_NAMES:
+            raise ScanError("Choose Standard, Thorough or All ports.")
         with self._lock:
             if self._current and self._current["status"] == "running":
                 raise ScanError("A scan is already running. Wait for it to finish or cancel it.", 409)
@@ -214,9 +216,10 @@ class ScanManager:
                 "--profile", profile,
             ]
             if gentle:
-                # Each device still gets one connection at a time (ports are probed
-                # sequentially per host); this limits how many devices are touched at once.
-                cmd += ["--workers", "8", "--timeout", "2", "--host-delay", "0.1"]
+                # Few connections to any one device at a time (fragile PLCs), many devices in parallel.
+                cmd += ["--workers", "512", "--per-host", "16", "--timeout", "1"]
+            else:
+                cmd += ["--workers", "1024", "--per-host", "128", "--timeout", "1"]
             if not modbus_probe:
                 cmd.append("--no-modbus-probe")
             if self.ports:
@@ -262,14 +265,17 @@ class ScanManager:
                     meta["status"] = "timed_out"
             proc.kill()
 
-        timer = threading.Timer(self.max_seconds, on_timeout)
-        timer.daemon = True
-        timer.start()
+        timer = None
+        if self.max_seconds and self.max_seconds > 0:  # optional administrator limit
+            timer = threading.Timer(self.max_seconds, on_timeout)
+            timer.daemon = True
+            timer.start()
         assert proc.stdout is not None
         for line in proc.stdout:
             log.append(line.rstrip("\n"))
         returncode = proc.wait()
-        timer.cancel()
+        if timer:
+            timer.cancel()
 
         findings = self._read_findings(scan_dir)
         with self._lock:

@@ -106,7 +106,7 @@ def test_scan_runs_end_to_end(client, listener):
 
 def test_invalid_profile_refused(client):
     resp = post(client, "/api/scan", {**GOOD, "profile": "everything"})
-    assert resp.status_code == 400 and "Standard or Thorough" in resp.get_json()["error"]
+    assert resp.status_code == 400 and "Standard, Thorough or All ports" in resp.get_json()["error"]
 
 
 def test_vulndb_disabled_without_cache_path(client):

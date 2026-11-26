@@ -27,6 +27,7 @@ import os
 import re
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
@@ -71,16 +72,51 @@ _VERSION_RE = re.compile(r"\d+(?:[._]\d+)*")
 
 
 # ---------------------------------------------------------------- fetching
-def _get_json(url: str, headers: dict | None = None, timeout: float = 60.0) -> dict:
+RETRIES = 6            # attempts per request
+RETRY_BASE_DELAY = 5.0  # seconds; doubles each attempt (5, 10, 20, 40, 60)
+_RETRY_HTTP = {403, 408, 429, 500, 502, 503, 504}  # NVD answers 403/503 when busy or rate-limiting
+
+
+def _retrying(fetch, url: str, *, sleep=time.sleep):
+    """Run fetch(), retrying dropped connections, timeouts and "busy" answers with backoff.
+
+    NVD and CISA regularly reset connections mid-handshake (SSL
+    UNEXPECTED_EOF) or answer 403/503 under load; one retry usually fixes it.
+    """
+    for attempt in range(1, RETRIES + 1):
+        try:
+            return fetch()
+        except urllib.error.HTTPError as exc:
+            if exc.code not in _RETRY_HTTP or attempt == RETRIES:
+                raise
+            reason = f"HTTP {exc.code}"
+        except (urllib.error.URLError, OSError, ValueError) as exc:  # ValueError: truncated JSON
+            if attempt == RETRIES:
+                raise
+            reason = str(getattr(exc, "reason", exc))
+        wait = min(60.0, RETRY_BASE_DELAY * 2 ** (attempt - 1))
+        host = urllib.parse.urlsplit(url).netloc
+        log.warning("%s: %s; retrying in %.0f s (attempt %d of %d)", host, reason, wait, attempt + 1, RETRIES)
+        sleep(wait)
+    raise RuntimeError("unreachable")
+
+
+def _get_json(url: str, headers: dict | None = None, timeout: float = 120.0) -> dict:
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, **(headers or {})})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 - fixed https URLs
-        return json.load(resp)
+
+    def fetch():
+        with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 - fixed https URLs
+            return json.load(resp)
+    return _retrying(fetch, url)
 
 
-def _get_text(url: str, timeout: float = 120.0) -> str:
+def _get_text(url: str, timeout: float = 180.0) -> str:
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 - fixed https URL
-        return resp.read().decode("utf-8", "replace")
+
+    def fetch():
+        with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 - fixed https URL
+            return resp.read().decode("utf-8", "replace")
+    return _retrying(fetch, url)
 
 
 def parse_oui_csv(text: str) -> dict[str, str]:
@@ -180,14 +216,25 @@ def build_cache(keywords: list[str], cpes: list[str], *, api_key: str | None = N
         if parsed:
             prefixes.append(f"cpe:2.3:{parsed['part']}:{parsed['vendor']}:{parsed['product']}")
     queries = [("keyword", k) for k in keywords] + [("cpe", p) for p in dict.fromkeys(prefixes)]
+    failed = []
     for i, (kind, value) in enumerate(queries):
         log.info("NVD query %d/%d: %s=%s", i + 1, len(queries), kind, value)
-        results = (fetch_nvd_fn(keyword=value, api_key=api_key) if kind == "keyword"
-                   else fetch_nvd_fn(cpe_prefix=value, api_key=api_key))
+        try:
+            results = (fetch_nvd_fn(keyword=value, api_key=api_key) if kind == "keyword"
+                       else fetch_nvd_fn(cpe_prefix=value, api_key=api_key))
+        except OSError as exc:  # one product failing must not throw away all the others
+            log.warning("Skipping %s=%s after repeated failures: %s", kind, value, exc)
+            failed.append(value)
+            results = []
         for cve in results:
             cves[cve["id"]] = cve
         if i + 1 < len(queries):
             sleep(delay)
+    if queries and len(failed) == len(queries):
+        raise OSError("NVD did not answer any query")
+    if failed:
+        log.warning("%d of %d NVD queries failed; run the update again later to fill them in",
+                    len(failed), len(queries))
     log.info("Downloading CISA Known Exploited Vulnerabilities list")
     cache = {
         "generated": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -396,7 +443,9 @@ def main(argv: list[str] | None = None) -> int:
         cache = build_cache(args.keyword, cpes, api_key=os.environ.get("NVD_API_KEY"),
                             fetch_oui_fn=fetch_oui if args.oui else None)
     except OSError as exc:
-        log.error("Download failed: %s (is this machine connected to the internet?)", exc)
+        log.error("Download failed after %d attempts: %s. The vulnerability sites may be busy or "
+                  "rate-limiting: try again in a few minutes (setting NVD_API_KEY makes this much less "
+                  "likely). If it keeps failing, check this machine's internet access or proxy.", RETRIES, exc)
         return 1
     write_cache(cache, args.out)
     s = cache_summary(cache)

@@ -64,7 +64,8 @@ Each run appends `scan_start` / `scan_end` entries to `logs/scanner/audit.jsonl`
 - **Read-only** Modbus: Read Device Identification plus one `read_holding_registers`.
   **The scanner never issues Modbus writes.** That writes *would* be accepted
   is reported as a finding, not demonstrated on live equipment.
-- Tunable gentleness: `--workers`, `--timeout`, `--host-delay`.
+- Tunable gentleness: `--per-host` (connections to one device at a time), `--workers` (overall), `--timeout`.
+- `--profile all` checks every TCP port (1-65535); device names come from DNS, NetBIOS and mDNS.
 
 ## Run it from the web console (Scan now button)
 
@@ -125,7 +126,7 @@ python -m scanner.scan --scope 10.20.30.0/24 --i-am-authorized --ticket CHG-1234
 
 # Gentler on sensitive OT: low concurrency, pause between hosts
 python -m scanner.scan --scope 10.20.30.0/24 --i-am-authorized --ticket CHG-1234 \
-    --workers 4 --timeout 2 --host-delay 0.25
+    --workers 64 --per-host 4 --timeout 2
 ```
 
 Docker:

@@ -379,22 +379,60 @@
 
   const profileValue = () => {
     const picked = document.querySelector('input[name="profile"]:checked');
-    return picked ? picked.value : "standard";
+    return picked ? picked.value : "all";
   };
+
+  const PROFILE_TEXT = {
+    all: "All ports: every device, every TCP port (1 to 65535)",
+    thorough: "Thorough: every device, about 130 services each (takes longer)",
+    standard: "Standard: every device, about 50 common services each",
+  };
+
+  // IPv4 "a.b.c.d" or "a.b.c.d/n" -> {net, mask}; null for anything else (ranges, IPv6).
+  function parseCidr(text) {
+    const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?:\/(\d{1,2}))?$/.exec(text.trim());
+    if (!m) return null;
+    const ip = ((Number(m[1]) << 24) >>> 0) + (Number(m[2]) << 16) + (Number(m[3]) << 8) + Number(m[4]);
+    const bits = m[5] === undefined ? 32 : Number(m[5]);
+    const mask = bits === 0 ? 0 : (~0 << (32 - bits)) >>> 0;
+    return { net: (ip & mask) >>> 0, mask };
+  }
+
+  function overlaps(a, b) {
+    const mask = (a.mask & b.mask) >>> 0;
+    return ((a.net & mask) >>> 0) === ((b.net & mask) >>> 0);
+  }
+
+  // Scope parts that are not on any network this machine is connected to.
+  function offNetworkParts(scopeText) {
+    const nets = ((meta && meta.scan.detected_networks) || []).map(parseCidr).filter(Boolean);
+    if (!nets.length) return [];
+    return scopeText.split(/[\s,]+/).filter(Boolean).filter((part) => {
+      const p = parseCidr(part);
+      return p && !nets.some((n) => overlaps(p, n));
+    });
+  }
 
   function openConfirm() {
     $("form-error").hidden = true;
-    $("confirm-scope").textContent = $("scope").value.trim();
+    const scopeText = $("scope").value.trim();
+    $("confirm-scope").textContent = scopeText;
     const lines = [
       `Approval / ticket: ${$("ticket").value.trim()}`,
-      profileValue() === "thorough"
-        ? "Thorough: every device, about 130 services each (takes longer)"
-        : "Standard: every device, about 50 common services each",
-      $("gentle").checked ? "Gentle mode: slower and lighter on devices" : "Normal speed (gentle mode is off)",
+      PROFILE_TEXT[profileValue()] || PROFILE_TEXT.standard,
+      $("gentle").checked ? "Gentle mode: few connections to each device at a time" : "Normal speed (gentle mode is off)",
       $("probe").checked ? "Reads device make, model and firmware (read-only)" : "Only checks which services are open",
       "Nothing on any device will be changed",
     ];
-    $("confirm-list").replaceChildren(...lines.map((t) => el("li", { text: t })));
+    const off = offNetworkParts(scopeText);
+    const items = lines.map((t) => el("li", { text: t }));
+    if (off.length) {
+      const nets = (meta.scan.detected_networks || []).join(", ");
+      items.unshift(el("li", { class: "form-error", text:
+        `Warning: ${off.join(", ")} is not a network this computer is on (it is on ${nets}). `
+        + "Devices there are only found if a router connects the two networks." }));
+    }
+    $("confirm-list").replaceChildren(...items);
     $("confirm-dialog").showModal();
     $("confirm-no").focus();
   }
@@ -452,11 +490,15 @@
     for (let i = (log || []).length - 1; i >= 0; i--) {
       if (log[i].includes("Stage: ")) { stage = log[i]; break; }
     }
-    if (stage.includes("Checking services")) {
-      return progress ? `Examining devices: ${progress.done} of ${progress.total}` : "Examining devices";
+    if (stage.includes("Looking up device names")) return "Looking up device names";
+    if (stage.includes("Identifying services")) {
+      return progress ? `Identifying services: ${progress.done} of ${progress.total} open ports` : "Identifying services";
+    }
+    if (stage.includes("Checking ports") || stage.includes("Checking services")) {
+      return progress ? `Checking ports: ${fmtCount(progress.done)} of ${fmtCount(progress.total)}` : "Checking ports";
     }
     if (stage.includes("Finding devices")) {
-      return progress ? `Finding devices: ${progress.done} of ${progress.total} addresses checked` : "Finding devices";
+      return progress ? `Finding devices: ${fmtCount(progress.done)} of ${fmtCount(progress.total)} checks` : "Finding devices";
     }
     return "Starting";
   }
@@ -505,14 +547,21 @@
     $("run-sub").textContent = `Running for ${fmtDuration(secs)}`;
     const kv = $("run-kv");
     kv.replaceChildren();
-    for (const [k, v] of [["Addresses", `${st.scope} (${st.addresses} total)`], ["Ticket", st.ticket],
-      ["Started by", st.operator], ["Mode", st.gentle ? "Gentle" : "Normal"]]) {
+    const log = st.log || [];
+    const found = log.map((l) => /Found (\d+) live device/.exec(l)).filter(Boolean).pop();
+    const openSoFar = log.filter((l) => /: port \d+ open \(/.test(l)).length;
+    const rows = [["Addresses", `${st.scope} (${fmtCount(st.addresses)} total)`]];
+    if (found) rows.push(["Devices found", found[1]]);
+    if (found) rows.push(["Open ports so far", String(openSoFar)]);
+    rows.push(["Ticket", st.ticket], ["Started by", st.operator],
+      ["Mode", `${st.gentle ? "Gentle" : "Normal"}, ${st.profile === "all" ? "all ports" : st.profile || "standard"}`]);
+    for (const [k, v] of rows) {
       kv.append(el("dt", { text: k }), el("dd", { text: String(v) }));
     }
-    const log = $("run-log");
-    const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 24;
-    log.textContent = (st.log || []).join("\n");
-    if (atBottom) log.scrollTop = log.scrollHeight;
+    const out = $("run-log");
+    const atBottom = out.scrollHeight - out.scrollTop - out.clientHeight < 24;
+    out.textContent = log.join("\n");
+    if (atBottom) out.scrollTop = out.scrollHeight;
   }
 
   async function showResults(id, scroll = true) {
@@ -553,16 +602,50 @@
         + "Most serious first; click a device to see its software and what to fix."
       : "";
     if (!devices.length) {
-      box.append(el("p", { class: "muted", text: s.status === "done"
-        ? "No devices responded inside the scanned addresses."
-        : "No results were recorded." }));
+      const off = offNetworkParts(s.scope || "");
+      box.append(el("p", { class: "muted", text: s.status !== "done"
+        ? "No results were recorded."
+        : off.length
+          ? `No devices responded. ${off.join(", ")} is not a network this computer is on `
+            + `(it is on ${(meta.scan.detected_networks || []).join(", ")}): scan that network instead.`
+          : "No devices responded inside the scanned addresses." }));
     } else {
+      box.append(deviceTable(devices));
       devices.forEach((d, i) => box.append(deviceCard(d, findings.filter((f) => f.host === d.ip), i)));
     }
     if (scroll) $("results-card").scrollIntoView({ behavior: "smooth", block: "start" });
   }
 
-  const FOUND_BY = { ping: "answered ping", tcp: "answered a connection", arp: "seen on the local network (ARP)" };
+  const FOUND_BY = {
+    ping: "answered ping", tcp: "answered a connection", arp: "answered on the local network (ARP)",
+    self: "is this scanner",
+  };
+  const NAME_SOURCE = {
+    inventory: "asset inventory", dns: "network DNS", netbios: "Windows network name", mdns: "Bonjour / mDNS",
+    modbus: "controller identity", "web page": "its web page title", role: "its role on the network",
+  };
+
+  const deviceTitle = (d) => d.display_name || d.name || d.hostname || d.ip;
+  const openPortsOf = (d) => d.open_ports || (d.services || []).map((s) => s.port);
+
+  // One-glance list of every device: name, address, maker and open ports.
+  function deviceTable(devices) {
+    const head = el("tr", {}, ...["Device name", "IP address", "MAC / maker", "Open ports"].map((t) => el("th", { text: t })));
+    const rows = devices.map((d) => {
+      const ports = openPortsOf(d);
+      const svc = new Map((d.services || []).map((s) => [s.port, s]));
+      const portText = ports.length
+        ? ports.map((p) => { const s = svc.get(p); return s && s.service ? `${p} (${s.service})` : String(p); }).join(", ")
+        : "none";
+      return el("tr", {},
+        el("td", { class: "wrap", text: deviceTitle(d) === d.ip ? "(no name found)" : deviceTitle(d) }),
+        el("td", { class: "mono", text: d.ip }),
+        el("td", { class: "wrap", text: [d.mac, d.vendor].filter(Boolean).join("  ·  ") }),
+        el("td", { class: "wrap", text: portText }));
+    });
+    return el("div", { class: "table-wrap device-table" },
+      el("table", { class: "history" }, el("thead", {}, head), el("tbody", {}, ...rows)));
+  }
 
   function deviceCard(d, deviceFindings, index) {
     const problems = deviceFindings.filter((f) => f.severity !== "INFO")
@@ -571,7 +654,7 @@
     const card = el("details", { class: `device alert sev-${worst || "OK"}` });
     if (worst === "CRITICAL" || (index === 0 && worst)) card.open = true;
 
-    const title = d.name || d.hostname || d.ip;
+    const title = deviceTitle(d);
     const sub = [title !== d.ip ? d.ip : null, d.type, d.vendor].filter(Boolean).join("  ·  ");
     card.append(el("summary", {},
       worst ? el("span", { class: `sev sev-${worst}`, text: titleCase(worst) })
@@ -588,8 +671,14 @@
       kv.append(el("dt", { text: label }), el("dd", { class: mono ? "mono" : "", text: String(value) }));
     };
     add("IP address", d.ip, true);
+    if (d.display_name && d.name_source) add("Name", `${d.display_name} (from ${NAME_SOURCE[d.name_source] || d.name_source})`);
     add("Name in inventory", d.name);
-    add("Network name", d.hostname);
+    add("DNS name", d.hostname);
+    add("Windows name", d.netbios_name);
+    add("Bonjour name", d.mdns_name);
+    const ports = openPortsOf(d);
+    add("Open ports", ports.length ? `${ports.length}: ${ports.join(", ")}` : "none");
+    if (d.ports_checked) add("Ports checked", fmtCount(d.ports_checked));
     add("MAC address", d.mac, true);
     add("Network card maker", d.vendor);
     add("Looks like", d.type);
@@ -600,9 +689,10 @@
     body.append(kv);
 
     if ((d.services || []).length) {
-      body.append(el("h4", { class: "occ-title", text: "Services and software found" }));
+      body.append(el("h4", { class: "occ-title", text: `Open ports and software (${d.services.length})` }));
       body.append(el("div", { class: "services" }, ...d.services.map((svc) =>
-        el("span", { class: "svc", title: svc.tls ? `Encryption: ${svc.tls}` : "" },
+        el("span", { class: "svc", title: [svc.tls ? `Encryption: ${svc.tls}` : "", svc.title ? `Page: ${svc.title}` : "",
+          svc.banner || ""].filter(Boolean).join("\n") },
           el("span", { class: "svc-port", text: String(svc.port) }),
           document.createTextNode(` ${svc.product ? `${svc.product}${svc.version ? ` ${svc.version}` : ""}` : (svc.service || "")}`)))));
     }
