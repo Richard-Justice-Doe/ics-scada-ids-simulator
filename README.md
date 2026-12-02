@@ -179,6 +179,55 @@ docker compose exec monitor python /app/report_generator.py
 
 Writes a Markdown summary to `logs/monitor/incident_report.md` and prints a console recap (time range, counts, types, assets).
 
+## Run the console on a Windows laptop (no Docker)
+
+Use this to assess a real network you are authorized to scan, with the AI analyst built in:
+
+```powershell
+.\run-console.cmd            # or: powershell -ExecutionPolicy Bypass -File .\run-console.ps1
+```
+
+On first run it creates a Python environment, asks you to choose a console password
+(user `admin`), and downloads the Ollama model (`qwen3:1.7b` by default; use
+`-Model qwen3:8b` or larger on a machine with more RAM or a GPU). It then opens
+**http://127.0.0.1:8090**.
+
+1. **Scan network** → **Update now** (one time, needs internet): downloads the NVD and CISA KEV
+   vulnerability data. Without it, only the built-in checks run.
+2. Enter the network range, the approval/ticket number, tick **authorized**, then **Scan now**.
+3. **Devices** tab: every device found, its services and vulnerabilities, and the AI's
+   **What to fix first** review, ready about a minute after the scan.
+
+- Data (scans, reviews, vulnerability database, password hash) is kept in `%LOCALAPPDATA%\ICS-Console`,
+  outside the repo.
+- `-Inventory site.toml` names your known devices and flags unknown ones. `-Bind <laptop-ip>` shares
+  the console on the LAN; put TLS in front first.
+- Discovery uses Windows' own ARP table and ping (no admin rights needed). Run it from a laptop
+  plugged into the segment you assess: devices behind firewalls or routers may not answer.
+
+## AI incident summaries (optional, local Ollama)
+
+The `analyst` service ([analyst/](analyst/)) groups related alerts into incidents
+(same source and target, no gap longer than 30 s). About 30 s after an incident's
+last alert, it asks a local [Ollama](https://ollama.com) model for a plain-English
+summary and next steps. The results appear on the console's **Incidents** tab.
+
+- **Advisory only.** Severity comes from the detection rules. The model cannot raise,
+  lower or hide anything, and every summary is labelled with who wrote it.
+- **Works without a model.** If Ollama is unreachable or answers badly, the incident
+  gets a rule-based summary instead, along with the reason the AI summary failed.
+- **Local only.** Alerts are sent only to the Ollama server on this machine
+  (`host.docker.internal:11434`).
+
+```bash
+ollama pull qwen3:1.7b                          # default; fits an 8 GB laptop next to the lab
+docker compose up -d --build analyst console
+OLLAMA_MODEL=qwen3:8b docker compose up -d analyst    # bigger model if you have the RAM/GPU
+OLLAMA_MODEL= docker compose up -d analyst            # rule-based summaries only
+```
+
+One-off run over any alert log: `python -m analyst.run --once --alerts logs/monitor/alerts.jsonl --out incidents.jsonl --model qwen3:1.7b`
+
 ## The web console
 
 Open **http://localhost:8080**. It has three tabs:

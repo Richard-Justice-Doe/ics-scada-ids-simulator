@@ -71,6 +71,9 @@ def _primary_guess() -> list[ipaddress.IPv4Interface]:
 
 def local_interfaces() -> list[ipaddress.IPv4Interface]:
     """This machine's IPv4 addresses with their networks (best effort, may be empty)."""
+    from scanner import winnet
+    if winnet.IS_WINDOWS:
+        return list(winnet.interfaces()) or _primary_guess()
     try:
         found = _linux_interfaces()
     except (ImportError, OSError, AttributeError):
@@ -93,7 +96,10 @@ def local_addresses() -> set[str]:
 
 
 def default_gateway(path: str = "/proc/net/route") -> str | None:
-    """The default router's address (Linux), or None."""
+    """The default router's address (Linux or Windows), or None."""
+    from scanner import winnet
+    if winnet.IS_WINDOWS and path == "/proc/net/route":
+        return winnet.default_gateway()
     try:
         with open(path, encoding="ascii", errors="replace") as handle:
             lines = handle.read().splitlines()[1:]

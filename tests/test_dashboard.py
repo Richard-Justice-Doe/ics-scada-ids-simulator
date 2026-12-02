@@ -109,3 +109,28 @@ def test_refuses_to_build_without_credentials():
 def _csrf(client):
     body = client.get("/", headers=_auth()).get_data(as_text=True)
     return re.search(r'name="csrf-token" content="([^"]+)"', body).group(1)
+
+
+# ------------------------------------------------------------ incidents
+def test_incidents_tab_disabled_without_path(client):
+    body = client.get("/api/incidents", headers=_auth()).get_json()
+    assert body == {"enabled": False, "total": 0, "incidents": []}
+
+
+def test_incidents_newest_first_and_latest_line_wins(alerts_file, tmp_path):
+    path = tmp_path / "incidents.jsonl"
+    rows = [{"id": "INC-a", "end": "2026-11-23T10:00:00Z", "analysis": {"summary": "old"}},
+            {"id": "INC-b", "end": "2026-11-23T11:00:00Z", "analysis": {"summary": "<b>x</b>"}},
+            {"id": "INC-a", "end": "2026-11-23T10:00:00Z", "analysis": {"summary": "new"}}]
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows) + "garbage\n", encoding="utf-8")
+    app = create_app([str(alerts_file)], allow_no_auth=True, incidents_path=str(path))
+    body = app.test_client().get("/api/incidents").get_json()
+    assert body["enabled"] is True and body["total"] == 2
+    assert [i["id"] for i in body["incidents"]] == ["INC-b", "INC-a"]
+    assert body["incidents"][1]["analysis"]["summary"] == "new"
+
+
+def test_incidents_requires_login(alerts_file, tmp_path):
+    app = create_app([str(alerts_file)], user="soc", password_hash=generate_password_hash(PASSWORD),
+                     incidents_path=str(tmp_path / "missing.jsonl"))
+    assert app.test_client().get("/api/incidents").status_code == 401

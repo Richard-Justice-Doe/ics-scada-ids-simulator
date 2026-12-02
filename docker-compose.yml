@@ -138,6 +138,41 @@ services:
       PYTHONUNBUFFERED: "1"
       PLC_HOST: "172.28.0.10"
 
+  # Analyst: groups alerts into incidents and writes plain-English summaries
+  # with a local Ollama model on the host. Advisory only: it never changes
+  # alerts or severities, and falls back to rule-based summaries if Ollama is
+  # unreachable. Set OLLAMA_MODEL="" for rule-based summaries only.
+  # Not on the ics-lab network: it only reads logs and talks to the host.
+  analyst:
+    build:
+      context: .
+      dockerfile: analyst/Dockerfile
+    container_name: ics-analyst
+    depends_on:
+      monitor:
+        condition: service_started
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./logs/monitor:/var/log/ics:ro
+      - canary-logs:/var/log/ics-canary:ro
+      - analyst-data:/var/lib/ics-analyst
+      - console-data:/var/lib/ics-console:ro
+      - ./config/lab_inventory.toml:/etc/ics/inventory.toml:ro
+    environment:
+      ANALYST_ALERT_FILES: /var/log/ics/alerts.jsonl /var/log/ics-canary/alerts.jsonl
+      ANALYST_OUTPUT: /var/lib/ics-analyst/incidents.jsonl
+      # Each finished console scan gets an AI "what to fix first" review.
+      ANALYST_SCANS_DIR: /var/lib/ics-console/scans
+      ANALYST_REVIEWS: /var/lib/ics-analyst/reviews.jsonl
+      ANALYST_INVENTORY: /etc/ics/inventory.toml
+      BASELINE_PATH: /var/log/ics/baseline.json
+      OLLAMA_URL: ${OLLAMA_URL:-http://host.docker.internal:11434}
+      # Small enough for an 8 GB laptop running the lab; use a larger model if you have the RAM/GPU.
+      OLLAMA_MODEL: ${OLLAMA_MODEL-qwen3:1.7b}
+      OLLAMA_TIMEOUT: ${OLLAMA_TIMEOUT:-300}
+    restart: unless-stopped
+
   # Web console: alerts in plain English + the "Scan now" button.
   # Open http://localhost:8080
   console:
@@ -159,7 +194,10 @@ services:
       - canary-logs:/var/log/ics-canary:ro
       - ./config/lab_inventory.toml:/etc/ics/inventory.toml:ro
       - console-data:/var/lib/ics-console
+      - analyst-data:/var/lib/ics-analyst:ro
     environment:
+      INCIDENTS_PATH: /var/lib/ics-analyst/incidents.jsonl
+      REVIEWS_PATH: /var/lib/ics-analyst/reviews.jsonl
       SITE_NAME: "Lab: simulated 13.8 kV substation"
       # Lab only: no login, and the port is bound to 127.0.0.1 above.
       # Real deployments must set DASHBOARD_USER / DASHBOARD_PASSWORD_HASH.
@@ -175,6 +213,7 @@ services:
 volumes:
   canary-logs:
   console-data:
+  analyst-data:
 
 networks:
   ics-lab:

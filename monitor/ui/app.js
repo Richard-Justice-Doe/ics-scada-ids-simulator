@@ -7,6 +7,7 @@
   const CSRF = document.querySelector('meta[name="csrf-token"]').content;
   const SEV_RANK = { CRITICAL: 0, HIGH: 1, MEDIUM: 2, LOW: 3, INFO: 4 };
   const PAGE = 50;
+  const TABS = ["alerts", "devices", "incidents", "scan", "help"];
 
   let meta = null;
   let alerts = [];
@@ -98,7 +99,8 @@
       b.classList.toggle("active", on);
       b.setAttribute("aria-selected", String(on));
     });
-    for (const panel of ["alerts", "scan", "help"]) $(`panel-${panel}`).hidden = panel !== name;
+    for (const panel of TABS) $(`panel-${panel}`).hidden = panel !== name;
+    if (name === "devices") loadDevices();
     if (name === "scan" && meta && meta.scan.enabled) {
       pollScan();
       // Show the latest finished scan straight away instead of an empty page.
@@ -283,7 +285,201 @@
 
   function scheduleAlerts() {
     clearInterval(alertTimer);
-    alertTimer = setInterval(() => { if ($("live").checked) loadAlerts(); }, 5000);
+    alertTimer = setInterval(() => {
+      if (!$("live").checked) return;
+      loadAlerts();
+      loadIncidents();
+      if (!$("panel-devices").hidden) loadDevices();
+    }, 5000);
+  }
+
+  // ------------------------------------------------------------ devices
+  let devices = [];
+  let deviceQuery = "";
+
+  async function loadDevices() {
+    let data, rev;
+    try {
+      [data, rev] = await Promise.all([api("/api/devices"), api("/api/reviews")]);
+    } catch (_) { return; }
+    devices = data.devices || [];
+    const s = data.summary || {};
+    $("d-total").textContent = fmtCount(s.total);
+    $("d-unknown").textContent = fmtCount(s.unknown);
+    $("d-risk").textContent = fmtCount(s.with_high_risk);
+    $("d-kev").textContent = fmtCount(s.kev);
+    $("d-unscanned").textContent = fmtCount(s.never_scanned);
+    const badge = $("tab-device-count");
+    badge.hidden = !s.total;
+    badge.textContent = String(s.total || 0);
+    renderReview((rev && rev.reviews || [])[0]);
+    renderDevices();
+  }
+
+  function renderReview(r) {
+    $("review-card").hidden = !r;
+    $("review-none").hidden = Boolean(r);
+    if (!r) return;
+    $("review-sub").textContent =
+      `Scan of ${r.scope || "?"}, finished ${localTime(r.scan_finished)}  ·  ${r.findings_reviewed} findings reviewed`;
+    const src = $("review-source");
+    src.className = `ai-source ${r.by === "ollama" ? "ai" : "rules"}`;
+    src.textContent = r.by === "ollama"
+      ? `AI review by ${r.model} (advisory). Every item below is backed by a verified scan finding.`
+      : `Rule-based review${r.ai_error ? ` (AI unavailable: ${r.ai_error})` : ""}`;
+    $("review-overview").textContent = r.overview || "";
+    $("review-priorities").replaceChildren(...(r.priorities || []).map((p) => {
+      const sev = sevNorm(p.severity);
+      const li = el("li", { class: `priority sev-${sev}` },
+        el("div", { class: "priority-head" },
+          el("span", { class: `sev sev-${sev}`, text: titleCase(sev) }),
+          el("strong", { text: p.title || "" })));
+      if (p.why) li.append(el("p", { text: p.why }));
+      if (p.fix) li.append(el("p", { class: "fix" }, el("strong", { text: "Fix: " }), document.createTextNode(p.fix)));
+      const meta = [];
+      if ((p.hosts || []).length) meta.push(`Devices: ${p.hosts.join(", ")}`);
+      if ((p.cves || []).length) meta.push(`CVEs: ${p.cves.join(", ")}`);
+      meta.push(`Findings: ${(p.findings || []).map((f) => f.id).join(", ")}`);
+      li.append(el("p", { class: "muted small", text: meta.join("  ·  ") }));
+      return li;
+    }));
+    const obs = r.observations || [];
+    $("review-obs-wrap").hidden = !obs.length;
+    $("review-observations").replaceChildren(...obs.map((o) => el("li", { text: o })));
+  }
+
+  function deviceMatches(d) {
+    if (!deviceQuery) return true;
+    const hay = [d.ip, d.name, d.type, d.vendor, d.mac, ...(d.cves || []),
+      ...(d.services || []).map((s) => `${s.service} ${s.product || ""} ${s.version || ""}`)].join(" ").toLowerCase();
+    return hay.includes(deviceQuery);
+  }
+
+  function renderDevices() {
+    const list = $("device-list");
+    const open = new Set([...list.querySelectorAll("details[open]")].map((x) => x.dataset.key));
+    const items = devices.filter(deviceMatches);
+    list.replaceChildren(...items.map((d) => deviceItem(d, open)));
+    $("device-empty").hidden = devices.length > 0;
+    $("device-caption").textContent = items.length
+      ? `${items.length} device${items.length === 1 ? "" : "s"}, most at risk first. Click a device for its services and findings.`
+      : (devices.length ? "No matching devices." : "");
+  }
+
+  const SEEN_TEXT = { sensor: "sensor (passive)", scan: "scan", inventory: "asset list" };
+
+  function deviceItem(d, open) {
+    const sev = d.worst ? sevNorm(d.worst) : "OK";
+    const card = el("details", { class: `alert sev-${sev}` });
+    card.dataset.key = d.ip;
+    if (open.has(d.ip)) card.open = true;
+    const tags = [];
+    if (d.unknown) tags.push(el("span", { class: "tag warn", text: "Unknown device" }));
+    if (d.kev) tags.push(el("span", { class: "tag bad", text: "Actively exploited" }));
+    if (d.not_seen) tags.push(el("span", { class: "tag", text: "Listed, not seen" }));
+    const label = d.name && d.name !== d.ip ? `${d.name} (${d.ip})` : d.ip;
+    const sub = [d.type, d.vendor, (d.open_ports || []).length ? `ports ${d.open_ports.slice(0, 8).join(", ")}${d.open_ports.length > 8 ? "…" : ""}` : null,
+      `seen by ${(d.seen_by || []).map((x) => SEEN_TEXT[x] || x).join(", ")}`].filter(Boolean).join("  ·  ");
+    card.append(el("summary", {},
+      el("span", { class: `sev sev-${sev === "OK" ? "LOW" : sev}`, text: sev === "OK" ? (d.scan_id ? "No issues" : "Not scanned") : titleCase(sev) }),
+      el("span", { class: "alert-title" }, label, ...tags),
+      el("span", { class: "alert-time", title: localTime(d.last_seen), text: d.last_seen ? timeAgo(d.last_seen) : "" }),
+      el("span", { class: "alert-sub", text: sub })));
+
+    const body = el("div", { class: "alert-body" });
+    const kv = el("dl", { class: "kv" });
+    const add = (k, v, mono) => {
+      if (v === undefined || v === null || v === "" || (Array.isArray(v) && !v.length)) return;
+      kv.append(el("dt", { text: k }), el("dd", { class: mono ? "mono" : "", text: Array.isArray(v) ? v.join(", ") : String(v) }));
+    };
+    add("IP address", d.ip, true);
+    add("MAC", d.mac, true);
+    add("Network card maker", d.vendor);
+    add("Type", d.type);
+    add("Seen by", (d.seen_by || []).map((x) => SEEN_TEXT[x] || x));
+    add("First / last seen", d.first_seen ? `${localTime(d.first_seen)}  →  ${localTime(d.last_seen)}` : "");
+    add("Talks to (Modbus)", d.talks_to, true);
+    add("Alerts from it", Object.entries(d.alerts || {}).map(([t, n]) => `${info(t).title} ×${n}`));
+    for (const [k, v] of Object.entries(d.ics_identity || {})) add(k, v);
+    add("Last scanned", d.scanned ? localTime(d.scanned) : (d.not_seen ? "" : "Never: run a scan to check its services"));
+    body.append(kv);
+
+    if ((d.services || []).length) {
+      body.append(el("h4", { class: "occ-title", text: "Services" }),
+        el("div", { class: "table-wrap" }, el("table", { class: "history" },
+          el("thead", {}, el("tr", {}, ...["Port", "Service", "Software", "Details"].map((h) => el("th", { text: h })))),
+          el("tbody", {}, ...d.services.map((s) => el("tr", {},
+            el("td", { class: "mono", text: String(s.port) }),
+            el("td", { text: s.service || "" }),
+            el("td", { text: [s.product, s.version].filter(Boolean).join(" ") || "unknown" }),
+            el("td", { class: "wrap", text: [s.tls, s.title, s.banner].filter(Boolean).join("  ·  ") })))))));
+    }
+    const fs = (d.findings || []).filter((f) => f.severity !== "INFO");
+    if (fs.length) {
+      body.append(el("h4", { class: "occ-title", text: `Findings (${fs.length})` }),
+        ...fs.sort((a, b) => (SEV_RANK[a.severity] ?? 9) - (SEV_RANK[b.severity] ?? 9)).map(findingCard));
+    }
+    card.append(body);
+    return card;
+  }
+
+  // ---------------------------------------------------------- incidents
+  async function loadIncidents() {
+    let data;
+    try { data = await api("/api/incidents"); } catch (_) { return; }
+    $("tab-incidents").hidden = !data.enabled;
+    const items = data.incidents || [];
+    const badge = $("tab-incident-count");
+    badge.hidden = !items.length;
+    badge.textContent = String(data.total || items.length);
+    const list = $("incident-list");
+    const open = new Set([...list.querySelectorAll("details[open]")].map((d) => d.dataset.key));
+    list.replaceChildren(...items.map((inc) => incidentCard(inc, open)));
+    $("incident-empty").hidden = items.length > 0;
+  }
+
+  function incidentCard(inc, open) {
+    const sev = sevNorm(inc.severity || inc.rule_severity);
+    const an = inc.analysis || {};
+    const card = el("details", { class: `alert sev-${sev}` });
+    card.dataset.key = inc.id;
+    if (open.has(inc.id)) card.open = true;
+    const n = inc.alert_count || 0;
+    card.append(el("summary", {},
+      el("span", { class: `sev sev-${sev}`, text: titleCase(sev) }),
+      el("span", { class: "alert-title", text: `${inc.source_ip || "?"} → ${inc.dest_ip || "?"}  ·  ${n} alert${n === 1 ? "" : "s"}` }),
+      el("span", { class: "alert-time", title: localTime(inc.end), text: timeAgo(inc.end) }),
+      el("span", { class: "alert-sub", text: an.summary || "" })));
+
+    const body = el("div", { class: "alert-body" });
+    const byAi = an.by === "ollama";
+    body.append(el("p", { class: `ai-source ${byAi ? "ai" : "rules"}`,
+      text: byAi
+        ? `AI summary by ${an.model} (advisory${an.likely_intent ? `, confidence in intent: ${an.confidence || "low"}` : ""})`
+        : `Rule-based summary${an.ai_error ? ` (AI unavailable: ${an.ai_error})` : ""}` }));
+    const explain = el("div", { class: "explain" });
+    explain.append(el("div", {}, el("h4", { text: "Summary" }), el("p", { text: an.summary || "" })));
+    if (an.likely_intent) explain.append(el("div", {}, el("h4", { text: "Likely intent" }), el("p", { text: an.likely_intent })));
+    const actions = Array.isArray(an.recommended_actions) ? an.recommended_actions : [];
+    if (actions.length) {
+      explain.append(el("div", { class: "todo" }, el("h4", { text: "What to do" }),
+        el("ol", { class: "steps" }, ...actions.map((a) => el("li", { text: String(a) })))));
+    }
+    body.append(explain);
+
+    const kv = el("dl", { class: "kv" });
+    const add = (label, value, mono) => {
+      if (value === undefined || value === null || value === "") return;
+      kv.append(el("dt", { text: label }), el("dd", { class: mono ? "mono" : "", text: String(value) }));
+    };
+    add("When", inc.start === inc.end ? localTime(inc.start) : `${localTime(inc.start)} to ${localTime(inc.end)}`);
+    add("Alerts", Object.entries(inc.alert_types || {}).map(([t, c]) => `${info(t).title} ×${c}`).join(", "));
+    add("Rule severity", inc.rule_severity);
+    if ((inc.attack_ids || []).length) add("Attack techniques", `${inc.attack_ids.join(", ")} (MITRE ATT&CK for ICS)`);
+    add("Incident ID", inc.id, true);
+    body.append(kv);
+    card.append(body);
+    return card;
   }
 
   // --------------------------------------------------------------- scan
@@ -787,6 +983,7 @@
     $("type-filter").addEventListener("change", (e) => { typeFilter = e.target.value; shown = PAGE; renderAlerts(); });
     $("live").addEventListener("change", () => { if ($("live").checked) loadAlerts(); });
     $("more").addEventListener("click", () => { shown += PAGE; renderAlerts(); });
+    $("device-search").addEventListener("input", (e) => { deviceQuery = e.target.value.trim().toLowerCase(); renderDevices(); });
 
     try {
       meta = await api("/api/meta");
@@ -795,14 +992,15 @@
       return;
     }
     setupScan();
-    await loadAlerts();
+    await Promise.all([loadAlerts(), loadIncidents()]);
     scheduleAlerts();
 
     let tab = location.hash.slice(1);
     if (!tab) {
       try { tab = localStorage.getItem("ics-tab") || "alerts"; } catch (_) { tab = "alerts"; }
     }
-    showTab(["alerts", "scan", "help"].includes(tab) ? tab : "alerts");
+    if (tab === "incidents" && $("tab-incidents").hidden) tab = "alerts";
+    showTab(TABS.includes(tab) ? tab : "alerts");
     if (meta.scan.enabled) pollScan(); // resume watching a scan started before a reload
   }
 

@@ -232,3 +232,12 @@ def test_admin_can_narrow_allowed_networks(tmp_path):
     with pytest.raises(ScanError) as exc:
         m.validate("10.20.31.7", "CHG-1", True)
     assert "outside" in str(exc.value)
+
+
+def test_loopback_refused_with_a_clear_reason(tmp_path):
+    from scan_runner import ScanError, ScanManager
+    manager = ScanManager(str(tmp_path), "auto", scanner_home=str(tmp_path), detect=lambda: [])
+    with pytest.raises(ScanError, match="not a network of devices"):
+        manager.validate("127.0.0.1", "CHG-1", True)
+    with pytest.raises(ScanError, match="public internet"):
+        manager.validate("8.8.8.8", "CHG-1", True)

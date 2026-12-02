@@ -322,3 +322,25 @@ dialog::backdrop { background: rgba(10, 16, 24, .55); }
 /* One-glance device list above the device cards */
 .device-table { margin: 0 0 1rem; }
 .device-table td { vertical-align: top; }
+
+/* Incidents tab: who wrote the summary */
+.ai-source { margin: .8rem 0 0; font-size: .8rem; font-weight: 600; }
+.ai-source.ai { color: var(--brand); }
+.ai-source.rules { color: var(--muted); }
+.explain .steps { margin: .2rem 0 0; }
+
+/* Devices tab */
+.tag { display: inline-block; margin-left: .45rem; padding: .05rem .45rem; border-radius: 999px; font-size: .72rem;
+  font-weight: 600; vertical-align: middle; background: var(--info-bg); color: var(--info); }
+.tag.warn { background: var(--high-bg); color: var(--high); }
+.tag.bad { background: var(--critical-bg); color: var(--critical); }
+.small { font-size: .8rem; }
+.review #review-overview { margin: .4rem 0 .8rem; }
+.priorities { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: .6rem; }
+.priority { border: 1px solid var(--border); border-left: 4px solid var(--info); border-radius: 8px; padding: .7rem .9rem; }
+.priority.sev-CRITICAL { border-left-color: var(--critical); }
+.priority.sev-HIGH { border-left-color: var(--high); }
+.priority.sev-MEDIUM { border-left-color: var(--medium); }
+.priority.sev-LOW { border-left-color: var(--low); }
+.priority-head { display: flex; gap: .6rem; align-items: center; flex-wrap: wrap; }
+.priority p { margin: .4rem 0 0; overflow-wrap: anywhere; }

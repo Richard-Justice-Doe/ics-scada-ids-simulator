@@ -185,6 +185,10 @@ class ScanManager:
             raise ScanError(f"Addresses not valid: {exc}") from exc
         for net in scope.networks:
             if not self._allowed(net):
+                if self.allowed_auto and (net.network_address.is_loopback or net.network_address.is_link_local
+                                          or net.network_address.is_multicast or net.network_address.is_reserved):
+                    raise ScanError(f"{net} is not a network of devices (loopback, link-local, multicast or "
+                                    "reserved addresses). Enter the address range of the network to assess.")
                 if self.allowed_auto:
                     raise ScanError(f"{net} is a public internet address. This console only scans private "
                                     "company networks; an administrator can allow other ranges with "

@@ -33,10 +33,40 @@ services:
       # The sensor is passive: its console shows alerts only, the Scan tab is
       # disabled. Run console/ on a separate assessment host to scan.
       SCAN_ENABLED: "0"
+      # Devices tab: passive devices + names from site.toml, plus any scan
+      # results copied from the assessment host into ./scans.
+      SCANS_DIR: /var/lib/ics-scans
+      INCIDENTS_PATH: /var/lib/ics-analyst/incidents.jsonl
+      REVIEWS_PATH: /var/lib/ics-analyst/reviews.jsonl
     volumes:
       - ./site.toml:/etc/ics/site.toml:ro
       - ./logs/ics:/var/log/ics
       - ${DASHBOARD_TLS_DIR:-./tls}:/etc/ics/tls:ro
+      - ./scans:/var/lib/ics-scans:ro
+      - ./logs/analyst:/var/lib/ics-analyst:ro
+
+  # AI analyst: incident summaries and "what to fix first" scan reviews, using an
+  # Ollama server reached over the MANAGEMENT network (OLLAMA_URL in .env). Advisory
+  # only; falls back to rule-based summaries when Ollama is unreachable or unset.
+  # Not on the host network and no capabilities: it only reads logs.
+  analyst:
+    build:
+      context: ..
+      dockerfile: analyst/Dockerfile
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      ANALYST_ALERT_FILES: /var/log/ics/alerts.jsonl /var/log/ics/suricata-alerts.jsonl
+      ANALYST_OUTPUT: /var/lib/ics-analyst/incidents.jsonl
+      ANALYST_SCANS_DIR: /var/lib/ics-scans
+      ANALYST_REVIEWS: /var/lib/ics-analyst/reviews.jsonl
+      ANALYST_INVENTORY: /etc/ics/site.toml
+      BASELINE_PATH: /var/log/ics/baseline.json
+    volumes:
+      - ./site.toml:/etc/ics/site.toml:ro
+      - ./logs/ics:/var/log/ics:ro
+      - ./scans:/var/lib/ics-scans:ro
+      - ./logs/analyst:/var/lib/ics-analyst
 
   # Signature IDS: ET Open + local ICS rules (Modbus/DNP3 app-layer enabled).
   suricata:

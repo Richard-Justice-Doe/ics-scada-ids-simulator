@@ -37,7 +37,8 @@ cp .env.example .env                  # interface, networks, writers, dashboard
 cp ../config/site.example.toml site.toml   # assets, ranges, maintenance windows
 # Directories written by non-root containers (eve-bridge runs as uid 10001):
 sudo install -d -o 10001 logs/ics
-sudo install -d logs/suricata logs/zeek captures tls
+sudo install -d -o 10002 logs/analyst          # AI analyst output (uid 10002)
+sudo install -d logs/suricata logs/zeek captures tls scans
 # Dashboard password hash -> DASHBOARD_PASSWORD_HASH in .env
 docker compose build ics-detector
 docker compose run --rm ics-detector python /app/app.py hash-password
@@ -51,6 +52,24 @@ Check it is working:
 - `ls logs/zeek` shows `conn.log`, plus `modbus*.log` once Modbus traffic is seen.
 - `docker compose logs suricata` shows no rule-load errors for `ics-local.rules`.
 - The dashboard opens at `https://<mgmt-ip>:8443` and asks for a login.
+
+## Devices and AI review
+
+The dashboard's **Devices** tab lists every device the sensor has seen
+passively, every device in `site.toml` `[[assets]]`, and devices found by
+authorized scans. Seen devices missing from `[[assets]]` are flagged
+**Unknown**, which is often the most valuable finding.
+
+- **Passive (always on):** devices appear as the sensor sees their traffic. No packets are sent.
+- **Scans:** the sensor never scans. Run `console/` on an assessment host
+  during an approved window, then copy the scan folder
+  (`/var/lib/ics-console/scans/<id>/`) into this host's `sensor/scans/`. The
+  devices are merged in and the analyst writes a **What to fix first** review.
+- **AI (Ollama):** set `OLLAMA_URL` and `OLLAMA_MODEL` in `.env`. Point it at
+  a GPU server on the management network; an 8B+ model is recommended for
+  reviews. The AI only ranks and explains the scanner's verified findings,
+  and anything it cites that is not a real finding or CVE is discarded. With
+  no Ollama server, rule-based summaries are used.
 
 ## Baseline
 

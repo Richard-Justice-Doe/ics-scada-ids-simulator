@@ -15,7 +15,10 @@ Security:
   * CSRF token on every state-changing request; strict Content-Security-Policy;
     the page renders all data with textContent (no HTML injection).
 
-Other settings: DASHBOARD_ALERT_FILES, BASELINE_PATH, SITE_NAME,
+Other settings: DASHBOARD_ALERT_FILES, BASELINE_PATH, SITE_NAME, INCIDENTS_PATH
+(analyst/run.py output; enables the Incidents tab), REVIEWS_PATH (AI network
+reviews, shown on the Devices tab), SCANS_DIR (scan results to merge into the
+device list when scanning is off here; ICS_SITE_CONFIG/SCAN_INVENTORY give names),
 SCAN_ALLOWED_SCOPES (default "auto": private networks + networks this machine
 is on; set CIDRs to narrow or to allow other ranges), SCAN_DEFAULT_SCOPE,
 SCAN_INVENTORY, SCAN_CVE_CACHE, SCAN_OUTPUT_DIR, SCAN_PORTS, SCAN_MAX_SECONDS.
@@ -34,6 +37,11 @@ from pathlib import Path
 
 from flask import Flask, Response, jsonify, render_template, request, send_file
 from werkzeug.security import check_password_hash, generate_password_hash
+
+try:  # sensor image: shared/ is on PYTHONPATH
+    from device_inventory import network_devices, summarize_devices
+except ImportError:  # console image: shared/ is a package under /app
+    from shared.device_inventory import network_devices, summarize_devices
 
 UI_DIR = Path(__file__).resolve().parent / "ui"
 API_LIMIT_DEFAULT = 500
@@ -153,6 +161,25 @@ def read_alerts(paths: list[str]) -> list[dict]:
     return alerts
 
 
+def read_incidents(path: str | None, sort_key: str = "end") -> list[dict]:
+    """Analyst records (incidents.jsonl / reviews.jsonl), newest first; a later line for the same id wins."""
+    if not path:
+        return []
+    latest: dict[str, dict] = {}
+    try:
+        with open(path, encoding="utf-8") as handle:
+            for line in handle:
+                try:
+                    record = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(record, dict) and record.get("id"):
+                    latest[str(record["id"])] = record
+    except (FileNotFoundError, PermissionError):
+        return []
+    return sorted(latest.values(), key=lambda r: str(r.get(sort_key, "")), reverse=True)
+
+
 def summarize(alerts: list[dict]) -> dict:
     return {
         "total": len(alerts),
@@ -184,6 +211,10 @@ def create_app(
     scan_manager=None,
     baseline_path: str | None = None,
     site_name: str = "",
+    incidents_path: str | None = None,
+    reviews_path: str | None = None,
+    inventory_path: str | None = None,
+    scans_dir: str | None = None,
 ) -> Flask:
     if not allow_no_auth and not (user and password_hash):
         raise ValueError("dashboard credentials required (or allow_no_auth for the lab)")
@@ -251,6 +282,28 @@ def create_app(
         body = {**summarize(alerts), "alerts": alerts[:limit], "baseline": baseline_status(baseline_path),
                 "generated": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
         return Response(json.dumps(body, default=str), mimetype="application/json")
+
+    @app.get("/api/incidents")
+    def api_incidents():
+        incidents = read_incidents(incidents_path)
+        body = {"enabled": bool(incidents_path), "total": len(incidents), "incidents": incidents[:API_LIMIT_DEFAULT]}
+        return Response(json.dumps(body, default=str), mimetype="application/json")
+
+    @app.get("/api/devices")
+    def api_devices():
+        devices = network_devices(
+            baseline_path=baseline_path, alerts=read_alerts(files),
+            scans_dir=scans_dir or (str(scan_manager.output_dir) if scan_manager else None),
+            inventory_path=inventory_path)
+        body = {"summary": summarize_devices(devices), "devices": devices[:API_LIMIT_MAX],
+                "inventory": bool(inventory_path)}
+        return Response(json.dumps(body, default=str), mimetype="application/json")
+
+    @app.get("/api/reviews")
+    def api_reviews():
+        reviews = read_incidents(reviews_path, sort_key="generated")
+        return Response(json.dumps({"enabled": bool(reviews_path), "reviews": reviews[:20]}, default=str),
+                        mimetype="application/json")
 
     # ------------------------------------------------------------- scanning
     class ScanningDisabled(Exception):
@@ -359,6 +412,24 @@ def build_scan_manager():
     )
 
 
+def start_embedded_analyst() -> None:
+    """Run the AI analyst (analyst/run.py) inside this process, for a single-machine install.
+
+    Configured by the same ANALYST_* / OLLAMA_* variables as the analyst container.
+    It only reads alert and scan files and appends its own output, so a background
+    thread is enough; if it cannot start, the console still runs.
+    """
+    import threading
+    try:
+        from analyst import run as analyst_run
+    except ImportError as exc:
+        print(f"WARNING: AI analyst not started ({exc}); is the repo root on PYTHONPATH?", file=sys.stderr)
+        return
+    threading.Thread(target=analyst_run.main, args=([],), name="analyst", daemon=True).start()
+    print(f"AI analyst running in the console: model {os.environ.get('OLLAMA_MODEL') or '(rules only)'} "
+          f"at {os.environ.get('OLLAMA_URL', 'http://localhost:11434')}", file=sys.stderr)
+
+
 def main(argv: list[str]) -> int:
     if argv[1:2] == ["hash-password"]:
         password = getpass.getpass("Console password: ")
@@ -397,9 +468,16 @@ def main(argv: list[str]) -> int:
         print("WARNING: serving plain HTTP. Set DASHBOARD_TLS_CERT/KEY or put a TLS reverse proxy in front.",
               file=sys.stderr)
 
+    if os.environ.get("ANALYST_EMBEDDED") == "1":
+        start_embedded_analyst()
+
     app = create_app(user=user, password_hash=password_hash, allow_no_auth=allow_no_auth,
                      scan_manager=scan_manager, baseline_path=os.environ.get("BASELINE_PATH"),
-                     site_name=os.environ.get("SITE_NAME", ""))
+                     site_name=os.environ.get("SITE_NAME", ""),
+                     incidents_path=os.environ.get("INCIDENTS_PATH"),
+                     reviews_path=os.environ.get("REVIEWS_PATH"),
+                     inventory_path=os.environ.get("SCAN_INVENTORY") or os.environ.get("ICS_SITE_CONFIG"),
+                     scans_dir=os.environ.get("SCANS_DIR"))
     app.run(host=os.environ.get("DASHBOARD_BIND", "0.0.0.0"),
             port=int(os.environ.get("DASHBOARD_PORT", "8080")),
             ssl_context=ssl_context, threaded=True, debug=False)

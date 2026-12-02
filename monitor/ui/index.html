@@ -29,6 +29,12 @@
     <button class="tab active" role="tab" aria-selected="true" data-tab="alerts">
       Alerts <span class="badge" id="tab-alert-count" hidden></span>
     </button>
+    <button class="tab" role="tab" aria-selected="false" data-tab="devices">
+      Devices <span class="badge" id="tab-device-count" hidden></span>
+    </button>
+    <button class="tab" role="tab" aria-selected="false" data-tab="incidents" id="tab-incidents" hidden>
+      Incidents <span class="badge" id="tab-incident-count" hidden></span>
+    </button>
     <button class="tab" role="tab" aria-selected="false" data-tab="scan">Scan network</button>
     <button class="tab" role="tab" aria-selected="false" data-tab="help">Help</button>
   </nav>
@@ -74,6 +80,64 @@
         <p id="empty-text">No alerts. The sensor is watching and will show anything suspicious here.</p>
       </div>
       <button id="more" class="secondary" hidden>Show more</button>
+    </section>
+
+    <!-- ============================= DEVICES ============================= -->
+    <section class="panel" id="panel-devices" role="tabpanel" hidden>
+      <div class="cards" id="device-cards">
+        <div class="stat"><span class="stat-label">Devices</span><span class="stat-num" id="d-total">0</span>
+          <span class="stat-hint">Seen, scanned or listed</span></div>
+        <div class="stat sev-HIGH"><span class="stat-label">Unknown</span><span class="stat-num" id="d-unknown">0</span>
+          <span class="stat-hint">Not in the asset list</span></div>
+        <div class="stat sev-CRITICAL"><span class="stat-label">High risk</span><span class="stat-num" id="d-risk">0</span>
+          <span class="stat-hint">Critical or high findings</span></div>
+        <div class="stat sev-CRITICAL"><span class="stat-label">Actively exploited</span><span class="stat-num" id="d-kev">0</span>
+          <span class="stat-hint">CISA KEV vulnerabilities</span></div>
+        <div class="stat sev-MEDIUM"><span class="stat-label">Not scanned</span><span class="stat-num" id="d-unscanned">0</span>
+          <span class="stat-hint">Seen passively only</span></div>
+      </div>
+
+      <div class="card review" id="review-card" hidden>
+        <div class="results-head">
+          <div>
+            <h2>What to fix first</h2>
+            <p class="muted" id="review-sub"></p>
+          </div>
+        </div>
+        <p class="ai-source" id="review-source"></p>
+        <p id="review-overview"></p>
+        <ol class="priorities" id="review-priorities"></ol>
+        <div id="review-obs-wrap" hidden>
+          <h4 class="occ-title">About the network</h4>
+          <ul class="steps" id="review-observations"></ul>
+        </div>
+      </div>
+      <p class="hint" id="review-none" hidden>Run a scan on the <strong>Scan network</strong> tab to get an AI review of what to fix first.
+        Vulnerabilities always come from the scanner and the NVD / CISA KEV data; the AI only ranks and explains them.</p>
+
+      <div class="toolbar">
+        <input type="search" id="device-search" placeholder="Search by IP, name, vendor, CVE…" aria-label="Search devices">
+      </div>
+      <p class="hint" id="device-caption"></p>
+      <div id="device-list" class="alert-list"></div>
+      <div id="device-empty" class="empty" hidden>
+        <div class="empty-icon" aria-hidden="true">?</div>
+        <h3>No devices yet</h3>
+        <p>Devices appear when the sensor sees traffic, when a scan finds them, or when they are listed in the asset inventory.</p>
+      </div>
+    </section>
+
+    <!-- ============================ INCIDENTS ============================ -->
+    <section class="panel" id="panel-incidents" role="tabpanel" hidden>
+      <p class="hint">Related alerts grouped into incidents, each with a plain-English summary.
+        Summaries are <strong>advisory</strong>: severity always comes from the detection rules, never from the AI.
+        An incident appears here about 30 seconds after its last alert.</p>
+      <div id="incident-list" class="alert-list" aria-live="polite"></div>
+      <div id="incident-empty" class="empty" hidden>
+        <div class="empty-icon" aria-hidden="true">✓</div>
+        <h3>No incidents yet</h3>
+        <p>When the sensor raises alerts, the analyst groups them here with a summary.</p>
+      </div>
     </section>
 
     <!-- ============================== SCAN ============================== -->

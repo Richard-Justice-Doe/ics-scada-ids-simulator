@@ -43,6 +43,7 @@ from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
+from scanner import winnet
 from scanner.fingerprint import identify, parse_http, parse_mysql_greeting
 from scanner.localnet import default_gateway, local_addresses, local_networks
 from shared.scope import Scope
@@ -526,6 +527,8 @@ def _ping_socket() -> socket.socket | None:
 
 def ping(ip: str, timeout: float) -> bool | None:
     """ICMP echo via an unprivileged ping socket. None if the OS does not allow it."""
+    if winnet.ping_available():
+        return winnet.ping_one(ip, timeout)
     sock = _ping_socket()
     if sock is None:
         return None
@@ -567,7 +570,9 @@ def _drain_pings(sock: socket.socket, wanted: set[str]) -> set[str]:
 
 
 def arp_table(path: str = "/proc/net/arp") -> dict[str, str]:
-    """IP -> MAC for complete entries in the OS neighbour table (Linux)."""
+    """IP -> MAC for complete entries in the OS neighbour table (Linux /proc, Windows `arp -a`)."""
+    if winnet.IS_WINDOWS and path == "/proc/net/arp":
+        return winnet.arp_table()
     try:
         with open(path, encoding="ascii", errors="replace") as handle:
             lines = handle.read().splitlines()[1:]
@@ -744,6 +749,8 @@ def verify_cached(ips: set[str], since: float, *, max_wait: float = CACHED_CHECK
 def ping_sweep(ips: list[str], timeout: float = 1.0, rate: int = 2000,
                progress: _Progress | None = None) -> set[str]:
     """Ping many addresses at once. Returns those that answered (empty if ping is not allowed)."""
+    if winnet.ping_available():
+        return winnet.ping_many(ips, timeout=timeout, progress=progress)
     sock = _ping_socket()
     if sock is None:
         return set()
