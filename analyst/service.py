@@ -20,6 +20,7 @@ from analyst.config import AnalystConfig
 from analyst.correlate import correlate, is_closed
 from analyst.guardrails import CveCache, priority_floor
 from analyst.ollama_client import OllamaClient, OllamaUnavailable
+from analyst.retrieve import Retriever
 from analyst.store import Store
 from analyst.triage import fallback, triage_incident
 
@@ -55,6 +56,7 @@ class Analyst:
         self.store = store
         self.clock = clock
         self.cves = CveCache(cfg.cve_cache)
+        self.retriever = Retriever(cfg, client, store, self.cves, clock=clock)
         self._model_checked = -1e18
         self._model_problem: str | None = None
 
@@ -82,8 +84,12 @@ class Analyst:
 
     # ------------------------------------------------------------- context
     def context_for(self, incident) -> tuple[list[dict], list[dict]]:
-        """(reference passages, past verdicts) for the prompt. Filled in by later features."""
-        return [], []
+        """(reference passages, past verdicts) for the prompt. Past verdicts: a later feature."""
+        try:
+            return self.retriever.for_incident(incident), []
+        except Exception:  # noqa: BLE001 - context is optional; triage goes on without it
+            log.exception("Retrieval failed for %s; triaging without reference passages", incident.id)
+            return [], []
 
     # ----------------------------------------------------------- incidents
     def pending_incidents(self, now: float) -> list:
@@ -107,6 +113,11 @@ class Analyst:
             return 0
         problem = self.model_problem()
         known = self.cves.refresh().ids
+        if not problem:
+            try:
+                self.retriever.refresh()
+            except Exception:  # noqa: BLE001 - see context_for
+                log.exception("Cannot refresh retrieval sources")
         for incident in pending:
             if problem:
                 record = fallback(incident, self.cfg, problem)

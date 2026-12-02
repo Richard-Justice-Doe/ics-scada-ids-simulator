@@ -94,7 +94,40 @@ the gap between consecutive alerts is at most `ANALYST_CORRELATION_WINDOW`
 seconds (default 30). Incident ids (`INC-…`) are derived from the pair and
 the first alert's time, so they are stable across restarts.
 
-### 2. Triage per incident
+### 2. Reference passages (retrieval)
+
+Each prompt carries a few reference passages, chosen in `analyst/retrieve.py`
+from sources nobody on the OT network can write:
+
+* the site playbook (`docs/INCIDENT_RESPONSE.md`): one passage per `##`
+  section, and one per row of the alert-type table;
+* the ATT&CK for ICS techniques the rules use;
+* the local CVE cache (NVD description, CVSS, CISA KEV), for CVEs that the
+  console's scans found on some host. Only the host IP and CVE id are taken
+  from scan findings, never their text, which quotes device banners.
+
+First come **pinned** passages, which need no model: the playbook rows for the
+incident's alert types, the "First 15 minutes" section for priority 1–2,
+the incident's ATT&CK techniques, and up to 3 CVEs that scans found on the
+incident's target (KEV first, then CVSS). Then **similarity search** with
+the embedding model fills up to `ANALYST_TOP_K` passages in total.
+
+* The search query is built only from validated fields (alert types, ATT&CK
+  ids, severity). A banner cannot steer what is retrieved.
+* Similarity search runs only when the embedding model is installed with its
+  pinned digest (or unpinned with `ANALYST_ALLOW_UNPINNED=1`). Otherwise, or
+  if embedding fails, the pinned passages are used alone.
+* Vectors are cached in `analyst-data` (`analyst.db`), keyed by model,
+  installed digest and text, so each passage is embedded once.
+* Passages are added most relevant first while they fit in
+  `ANALYST_MAX_INPUT_CHARS`; a passage that does not fit is left out whole.
+  The incident itself is never pushed out by passages.
+* `guardrails.retrieved` in each enriched record lists the passage ids that
+  were actually in the prompt.
+
+Edit the playbook and the analyst picks up the change on its next cycle.
+
+### 3. Triage per incident
 
 Once an incident has been quiet for one window, the analyst sends it to the
 model through `/api/chat` with `format: "json"`, temperature 0.1, a timeout and
@@ -179,6 +212,9 @@ Mitigations (`analyst/sanitize.py`, `analyst/triage.py`):
 | `ANALYST_MAX_INPUT_CHARS` | `6000` | Cap on prompt size |
 | `ANALYST_FIELD_MAX_CHARS` | `200` | Cap per device-controlled field |
 | `ANALYST_TIMEOUT` / `ANALYST_RETRIES` | `120` / `2` | Per request |
+| `ANALYST_TOP_K` | `4` | Reference passages per prompt (pinned ones count; similarity search fills the rest) |
+| `ANALYST_IR_DOC` | `/data/docs/INCIDENT_RESPONSE.md` | Playbook used for retrieval |
+| `ANALYST_CVE_CACHE` / `ANALYST_SCAN_DIR` | `/data/console/cve_cache.json` / `/data/console/scans` | CVE cache and scan results (read-only) |
 | `ANALYST_ENRICHED_FILE` (console) | `/var/log/ics-analyst/enriched.jsonl` | What the console reads |
 
 The same keys (lower-case, without the `ANALYST_` prefix) can go in the

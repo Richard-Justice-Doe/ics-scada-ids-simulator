@@ -98,20 +98,52 @@ def incident_block(incident: Incident, field_limit: int) -> str:
     return "\n".join(lines)
 
 
+INSTRUCTION = "Triage this incident. Reply with the JSON object only."
+
+
+def _reference(p: dict) -> str:
+    return f"<reference source=\"{clean(p.get('source'), 60)}\">{clean(p.get('text'), 1500)}</reference>"
+
+
+def _past_verdict(e: dict) -> str:
+    return f"<past_verdict verdict=\"{clean(e.get('verdict'), 20)}\">{clean(e.get('text'), 600)}</past_verdict>"
+
+
+def select_context(incident: Incident, *, passages=(), examples=(), max_chars: int = 6000,
+                   field_limit: int = 200) -> tuple[str, list[dict], list[dict]]:
+    """(user prompt, passages used, examples used).
+
+    The incident comes first and the closing instruction is never cut. Passages
+    and examples are added in the order given (most relevant first) while they
+    fit in max_chars; the rest are left out whole rather than cut in half.
+    """
+    head = truncate_total(incident_block(incident, field_limit), max_chars - len(INSTRUCTION) - 2)
+    body = [head]
+    used = len(head) + 2 + len(INSTRUCTION)
+    kept_groups = []
+    for title, items, render in (("Reference passages:", passages, _reference),
+                                 ("Past analyst verdicts on similar incidents:", examples, _past_verdict)):
+        kept, lines = [], []
+        for item in items:
+            line = render(item)
+            cost = len(line) + 2 + (0 if lines else len(title) + 2)
+            if used + cost > max_chars:
+                break
+            used += cost
+            kept.append(item)
+            lines.append(line)
+        if lines:
+            body += [title, *lines]
+        kept_groups.append(kept)
+    body.append(INSTRUCTION)
+    return truncate_total("\n\n".join(body), max_chars), kept_groups[0], kept_groups[1]
+
+
 def build_messages(incident: Incident, *, passages=(), examples=(), max_chars: int = 6000,
                    field_limit: int = 200) -> list[dict]:
-    body = [incident_block(incident, field_limit)]
-    if passages:
-        body.append("Reference passages:")
-        body += [f"<reference source=\"{clean(p.get('source'), 60)}\">{clean(p.get('text'), 1500)}</reference>"
-                 for p in passages]
-    if examples:
-        body.append("Past analyst verdicts on similar incidents:")
-        body += [f"<past_verdict verdict=\"{clean(e.get('verdict'), 20)}\">{clean(e.get('text'), 600)}</past_verdict>"
-                 for e in examples]
-    body.append("Triage this incident. Reply with the JSON object only.")
-    return [{"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": truncate_total("\n\n".join(body), max_chars)}]
+    prompt, _, _ = select_context(incident, passages=passages, examples=examples, max_chars=max_chars,
+                                  field_limit=field_limit)
+    return [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": prompt}]
 
 
 def _record(incident: Incident, cfg, **fields) -> dict:
@@ -136,8 +168,9 @@ def fallback(incident: Incident, cfg, reason: str) -> dict:
 
 
 def triage_incident(incident: Incident, *, client, cfg, known_cves: set[str], passages=(), examples=()) -> dict:
-    messages = build_messages(incident, passages=passages, examples=examples,
-                              max_chars=cfg.max_input_chars, field_limit=cfg.field_max_chars)
+    prompt, passages, examples = select_context(incident, passages=passages, examples=examples,
+                                                max_chars=cfg.max_input_chars, field_limit=cfg.field_max_chars)
+    messages = [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": prompt}]
     started = time.monotonic()
     answer, error = None, ""
     for _ in range(INVALID_ANSWER_ATTEMPTS):

@@ -99,8 +99,8 @@ class OllamaClient:
         return {_normalize_name(m.get("name", "")): _normalize_digest(m.get("digest", ""))
                 for m in result.get("models", []) if isinstance(m, dict)}
 
-    def verify_model(self, name: str, digest: str, *, allow_unpinned: bool = False) -> None:
-        """Raise OllamaUnavailable unless `name` is installed with the pinned digest."""
+    def verify_model(self, name: str, digest: str, *, allow_unpinned: bool = False) -> str:
+        """The installed digest; raise OllamaUnavailable unless `name` is installed with the pinned digest."""
         models = self.installed()
         have = models.get(_normalize_name(name))
         if have is None:
@@ -108,8 +108,9 @@ class OllamaClient:
         want = _normalize_digest(digest)
         if not want:
             if allow_unpinned:
-                log.warning("Model %s is not pinned (installed digest %s). Set ANALYST_MODEL_DIGEST.", name, have)
-                return
+                log.warning("Model %s is not pinned (installed digest %s). Set its digest pin.", name, have)
+                return have
             raise OllamaUnavailable(f"model {name} has no pinned digest; set ANALYST_MODEL_DIGEST={have}")
         if have != want:
             raise OllamaUnavailable(f"model {name} digest mismatch: installed {have[:12]}, pinned {want[:12]}")
+        return have
