@@ -25,6 +25,14 @@
 #   HMI 172.28.0.20  --Modbus/TCP-->  PLC 172.28.0.10:502
 #   monitor sniffs PLC eth0 (shared netns)
 #
+# AI analyst (advisory only, see docs/AI_ANALYST.md):
+#   analyst + ollama sit alone on the internal network `ai-internal`
+#   (internal: true, no published ports, no internet, no route to ics-lab).
+#   The analyst reads alerts/scans/CVE cache read-only and writes only
+#   logs/analyst/. If either is down, detection and the console still work.
+#   Install the model once (needs internet):
+#     docker compose --profile ai-setup run --rm ollama-pull
+#
 # ---------------------------------------------------------------------------
 
 services:
@@ -159,22 +167,113 @@ services:
       - canary-logs:/var/log/ics-canary:ro
       - ./config/lab_inventory.toml:/etc/ics/inventory.toml:ro
       - console-data:/var/lib/ics-console
+      # AI analyst output, read-only: the console only displays it.
+      - ./logs/analyst:/var/log/ics-analyst:ro
     environment:
       SITE_NAME: "Lab: simulated 13.8 kV substation"
       # Lab only: no login, and the port is bound to 127.0.0.1 above.
       # Real deployments must set DASHBOARD_USER / DASHBOARD_PASSWORD_HASH.
       DASHBOARD_ALLOW_NO_AUTH: "1"
-      DASHBOARD_ALERT_FILES: /var/log/ics/alerts.jsonl /var/log/ics-canary/alerts.jsonl
+      DASHBOARD_ALERT_FILES: /var/log/ics/alerts.jsonl /var/log/ics-canary/alerts.jsonl /var/log/ics-analyst/ai_alerts.jsonl
       BASELINE_PATH: /var/log/ics/baseline.json
       # Scan button. No addresses are configured: the console suggests the
       # network it is connected to and accepts any private network.
       SCAN_ENABLED: "1"
       SCAN_INVENTORY: /etc/ics/inventory.toml
+      # AI triage panel (shows logs/analyst/enriched.jsonl next to the original alerts).
+      ANALYST_ENABLED: "1"
+      ANALYST_ENRICHED_FILE: /var/log/ics-analyst/enriched.jsonl
+    restart: unless-stopped
+
+  # Local LLM server. Only reachable from `analyst` on ai-internal; no ports
+  # are published and the network has no route to the internet or the lab.
+  ollama:
+    image: ollama/ollama:0.6.8
+    container_name: ics-ollama
+    hostname: ollama
+    networks:
+      - ai-internal
+    volumes:
+      - ollama-models:/root/.ollama
+    environment:
+      OLLAMA_HOST: "0.0.0.0:11434"
+      OLLAMA_KEEP_ALIVE: "30m"
+    restart: unless-stopped
+
+  # One-off model download (needs internet). Not started by `up`:
+  #   docker compose --profile ai-setup run --rm ollama-pull
+  # Prints the digests to pin in ANALYST_MODEL_DIGEST / ANALYST_EMBED_DIGEST.
+  ollama-pull:
+    image: ollama/ollama:0.6.8
+    profiles: ["ai-setup"]
+    networks:
+      - ai-setup
+    volumes:
+      - ollama-models:/root/.ollama
+    environment:
+      ANALYST_MODEL: ${ANALYST_MODEL:-qwen2.5:7b-instruct}
+      ANALYST_EMBED_MODEL: ${ANALYST_EMBED_MODEL:-nomic-embed-text}
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        ollama serve >/dev/null 2>&1 & pid=$$!
+        sleep 3
+        ollama pull "$$ANALYST_MODEL" && ollama pull "$$ANALYST_EMBED_MODEL" && ollama list &&
+          echo "Digests to pin (sha256 of each model manifest):" &&
+          cd /root/.ollama/models/manifests/registry.ollama.ai && find . -type f -exec sha256sum {} +
+        status=$$?
+        kill $$pid
+        exit $$status
+
+  # Advisory triage of alerts and scan findings. Never writes alerts, never
+  # touches the OT network: only `ai-internal`, every capability dropped.
+  analyst:
+    build:
+      context: .
+      dockerfile: analyst/Dockerfile
+    container_name: ics-analyst
+    hostname: analyst
+    depends_on:
+      ollama:
+        condition: service_started
+    networks:
+      - ai-internal
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      # inputs, read-only
+      - ./logs/monitor:/data/monitor:ro
+      - canary-logs:/data/canary:ro
+      - console-data:/data/console:ro
+      - ./docs/INCIDENT_RESPONSE.md:/data/docs/INCIDENT_RESPONSE.md:ro
+      # its own output
+      - ./logs/analyst:/var/log/ics-analyst
+      - analyst-data:/var/lib/ics-analyst
+    environment:
+      ANALYST_ENABLED: "1"
+      ANALYST_MODEL: ${ANALYST_MODEL:-qwen2.5:7b-instruct}
+      ANALYST_EMBED_MODEL: ${ANALYST_EMBED_MODEL:-nomic-embed-text}
+      # Pin: paste the digests `ollama-pull` prints (see docs/AI_ANALYST.md).
+      ANALYST_MODEL_DIGEST: ${ANALYST_MODEL_DIGEST:-}
+      ANALYST_EMBED_DIGEST: ${ANALYST_EMBED_DIGEST:-}
+      # Lab convenience: accept an unpinned model with a warning. Set to 0
+      # (or set the digests above) anywhere outside the lab.
+      ANALYST_ALLOW_UNPINNED: ${ANALYST_ALLOW_UNPINNED:-1}
+      OLLAMA_URL: http://ollama:11434
+      ANALYST_CORRELATION_WINDOW: "30"
+      ANALYST_MAX_INPUT_CHARS: "6000"
     restart: unless-stopped
 
 volumes:
   canary-logs:
   console-data:
+  analyst-data:
+  ollama-models:
 
 networks:
   ics-lab:
@@ -184,3 +283,12 @@ networks:
       config:
         - subnet: 172.28.0.0/24
           gateway: 172.28.0.1
+  # AI analyst network: no gateway to the host's networks or the internet.
+  ai-internal:
+    name: ics-ai-internal
+    driver: bridge
+    internal: true
+  # Used only by the one-off `ollama-pull` model download.
+  ai-setup:
+    name: ics-ai-setup
+    driver: bridge

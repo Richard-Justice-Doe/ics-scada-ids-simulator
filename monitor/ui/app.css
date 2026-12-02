@@ -322,3 +322,28 @@ dialog::backdrop { background: rgba(10, 16, 24, .55); }
 /* One-glance device list above the device cards */
 .device-table { margin: 0 0 1rem; }
 .device-table td { vertical-align: top; }
+
+/* ---------- AI triage panel (advisory; visually separate from the alert) ---------- */
+:root { --ai: #5b3fa8; --ai-bg: #f3effc; }
+@media (prefers-color-scheme: dark) { :root { --ai: #c2b0f5; --ai-bg: #231c36; } }
+.ai-panel {
+  margin-top: 1rem; padding: .8rem 1rem; border: 1px dashed var(--ai); border-radius: var(--radius);
+  background: var(--ai-bg);
+}
+.ai-panel h4 { margin: .6rem 0 .2rem; }
+.ai-head { display: flex; align-items: center; gap: .5rem; flex-wrap: wrap; }
+.ai-badge {
+  font-size: .7rem; font-weight: 700; letter-spacing: .05em; padding: .1rem .4rem; border-radius: 4px;
+  background: var(--ai); color: var(--surface);
+}
+.ai-label { color: var(--ai); font-size: .85rem; font-style: italic; }
+.ai-meta { display: flex; gap: .5rem; flex-wrap: wrap; align-items: center; margin: .5rem 0; }
+.ai-pri { font-weight: 600; padding: .1rem .5rem; border-radius: 999px; background: var(--surface); border: 1px solid var(--border); }
+.ai-pri.pri-1 { color: var(--critical); border-color: var(--critical); }
+.ai-pri.pri-2 { color: var(--high); border-color: var(--high); }
+.ai-chip { font-size: .85rem; color: var(--muted); }
+.ai-note { font-size: .85rem; color: var(--muted); }
+.ai-actions { display: flex; gap: .5rem; flex-wrap: wrap; align-items: center; margin-top: .6rem; }
+.fix-first { margin: .4rem 0 0; padding-left: 1.3rem; }
+.fix-first li { margin: .3rem 0; }
+.tag-ml { font-size: .7rem; font-weight: 700; padding: .05rem .35rem; border-radius: 4px; background: var(--ai); color: var(--surface); }

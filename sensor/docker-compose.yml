@@ -33,6 +33,9 @@ services:
       # The sensor is passive: its console shows alerts only, the Scan tab is
       # disabled. Run console/ on a separate assessment host to scan.
       SCAN_ENABLED: "0"
+      # No AI analyst on the sensor: it needs ~8 GB RAM and must not share the
+      # capture host. Run analyst/ + ollama on a separate host (docs/AI_ANALYST.md).
+      ANALYST_ENABLED: "0"
     volumes:
       - ./site.toml:/etc/ics/site.toml:ro
       - ./logs/ics:/var/log/ics

@@ -8,7 +8,7 @@ RUN pip install --no-cache-dir -r /app/requirements.txt
 
 COPY shared/ /app/shared/
 COPY scanner/ /app/scanner/
-COPY monitor/app.py monitor/scan_runner.py /app/
+COPY monitor/app.py monitor/scan_runner.py monitor/triage.py /app/
 COPY monitor/ui/ /app/ui/
 
 # Web-facing: run unprivileged. Scans use plain TCP connects (no raw sockets).

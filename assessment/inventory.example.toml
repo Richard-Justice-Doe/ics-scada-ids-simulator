@@ -1,0 +1,18 @@
+# Your known devices. Copy to inventory.toml and list every device you expect.
+# Anything a scan finds that is NOT listed here is flagged as "unknown device":
+# that is how you spot something that should not be on the network.
+#
+# Tip: run one scan first, review the devices it finds, and add the ones you
+# recognize here.
+
+[[assets]]
+ip = "192.168.1.1"
+name = "Router"
+
+[[assets]]
+ip = "192.168.1.50"
+name = "Security box (this host)"
+
+# [[assets]]
+# ip = "192.168.1.20"
+# name = "NAS"

@@ -19,3 +19,10 @@ sensor/tls/
 # Scanner outputs and CVE cache
 data/
 out/
+
+# Local compose settings (model choice, digests)
+.env
+
+# Assessment deployment: secrets, site data
+assessment/tls/
+assessment/inventory.toml

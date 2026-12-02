@@ -38,7 +38,7 @@ def parse_ts(value) -> float | None:
 
 def alert_ref(alert: dict) -> str:
     """Key that links an original alert to its incident (the console uses the same one)."""
-    return "|".join(str(alert.get(k, "")) for k in ("timestamp", "alert_type", "source_ip", "dest_ip"))
+    return "|".join("" if alert.get(k) is None else str(alert.get(k)) for k in ("timestamp", "alert_type", "source_ip", "dest_ip"))
 
 
 def max_severity(severities) -> str:

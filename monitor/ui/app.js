@@ -18,6 +18,7 @@
   let scanTimer = null;
   let scanRunning = false;
   let watchScanId = null;
+  let triage = null; // AI analyst output (advisory); null when off or unreachable
   const knownTypes = new Set();
 
   // ------------------------------------------------------------ helpers
@@ -113,9 +114,18 @@
   }
 
   // ------------------------------------------------------------- alerts
+  async function loadTriage() {
+    if (!meta || !meta.ai || !meta.ai.enabled) return;
+    try {
+      triage = await api("/api/triage");
+    } catch (_) {
+      triage = null; // the AI panel is optional: alerts keep working without it
+    }
+  }
+
   async function loadAlerts() {
     try {
-      const data = await api("/api/alerts?limit=2000");
+      const [data] = await Promise.all([api("/api/alerts?limit=2000"), loadTriage()]);
       alerts = data.alerts || [];
       updateStatus(data.baseline);
       updateCounts(data);
@@ -277,8 +287,82 @@
       body.append(el("h4", { class: "occ-title", text: `All ${count} occurrences` }), occ);
       if (count > shownItems.length) body.append(el("p", { class: "muted", text: `…and ${count - shownItems.length} more` }));
     }
+    const ai = aiPanel(group);
+    if (ai) body.append(ai);
     card.append(body);
     return card;
+  }
+
+  // ---------------------------------------------------------- AI triage
+  // Same key as analyst/correlate.py alert_ref().
+  const alertRef = (a) => ["timestamp", "alert_type", "source_ip", "dest_ip"]
+    .map((k) => (a[k] === undefined || a[k] === null ? "" : String(a[k]))).join("|");
+
+  const PRIORITY_TEXT = { 1: "act now", 2: "investigate today", 3: "review", 4: "low", 5: "for the record" };
+  const pct = (x) => (typeof x === "number" ? `${Math.round(x * 100)}%` : "n/a");
+
+  function incidentFor(group) {
+    if (!triage || !triage.refs) return null;
+    for (const a of group.items) {
+      const id = triage.refs[alertRef(a)];
+      if (id && triage.incidents[id]) return triage.incidents[id];
+    }
+    return null;
+  }
+
+  function aiHead(title) {
+    return el("div", { class: "ai-head" },
+      el("span", { class: "ai-badge", text: "AI" }),
+      el("strong", { text: title }),
+      el("span", { class: "ai-label", text: (meta.ai && meta.ai.label) || "AI suggestion — verify before acting" }));
+  }
+
+  // The AI text sits below the original alert, which is never changed.
+  function aiPanel(group) {
+    if (!meta.ai || !meta.ai.enabled) return null;
+    const box = el("section", { class: "ai-panel", "aria-label": "AI triage" }, aiHead("AI triage"));
+    const inc = incidentFor(group);
+    if (!inc) {
+      box.append(el("p", { class: "muted", text: triage
+        ? "Not triaged yet. The analyst looks at an incident shortly after its last related alert."
+        : "AI analyst not reachable. The alert above is unaffected." }));
+      return box;
+    }
+    const metaRow = el("div", { class: "ai-meta" },
+      el("span", { class: `ai-pri pri-${inc.priority}`, text: `Priority ${inc.priority}: ${PRIORITY_TEXT[inc.priority] || ""}` }));
+    if (inc.critical) {
+      metaRow.append(el("span", { class: "ai-note", text: "Fixed at priority 1 by the rules (critical alert)" }));
+    } else if (inc.ai_priority && inc.ai_priority > inc.priority) {
+      metaRow.append(el("span", { class: "ai-note",
+        text: `AI suggested ${inc.ai_priority}; kept at the rule-engine minimum` }));
+    }
+    box.append(metaRow);
+    if (inc.status !== "ok" || !inc.triage) {
+      box.append(el("p", { class: "muted", text:
+        `AI triage unavailable${inc.reason ? ` (${inc.reason})` : ""}. The alert above is unaffected.` }));
+      return box;
+    }
+    const t = inc.triage;
+    metaRow.append(
+      el("span", { class: "ai-chip", text: `False-positive likelihood ${pct(t.false_positive_likelihood)}` }),
+      el("span", { class: "ai-chip", text: `Confidence ${pct(t.confidence)}` }));
+    if (t.summary) box.append(el("p", { text: t.summary }));
+    if (t.likely_attack_chain) {
+      box.append(el("h4", { text: "Likely attack chain" }), el("p", { text: t.likely_attack_chain }));
+    }
+    if (t.recommended_steps.length) {
+      box.append(el("h4", { text: "Suggested steps" }),
+        el("ol", { class: "steps" }, ...t.recommended_steps.map((x) => el("li", { text: x }))));
+    }
+    const kv = el("dl", { class: "kv" });
+    const add = (label, value) => { if (value) kv.append(el("dt", { text: label }), el("dd", { text: value })); };
+    add("ATT&CK (AI)", t.attack_ids.join(", "));
+    add("CVEs (from local cache)", t.cited_cves.join(", "));
+    add("Incident", `${inc.id}: ${inc.alert_count || "?"} related alert${inc.alert_count === 1 ? "" : "s"}, `
+      + `${localTime(inc.start)} to ${localTime(inc.end)}`);
+    add("Model", `${inc.model}, ${timeAgo(inc.generated)}`);
+    box.append(kv);
+    return box;
   }
 
   function scheduleAlerts() {

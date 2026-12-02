@@ -19,6 +19,10 @@ Other settings: DASHBOARD_ALERT_FILES, BASELINE_PATH, SITE_NAME,
 SCAN_ALLOWED_SCOPES (default "auto": private networks + networks this machine
 is on; set CIDRs to narrow or to allow other ranges), SCAN_DEFAULT_SCOPE,
 SCAN_INVENTORY, SCAN_CVE_CACHE, SCAN_OUTPUT_DIR, SCAN_PORTS, SCAN_MAX_SECONDS.
+
+AI analyst panel (advisory only): ANALYST_ENABLED=1 shows the triage that the
+separate analyst service wrote to ANALYST_ENRICHED_FILE, next to the original
+alerts. The console never talks to the analyst or the model.
 """
 from __future__ import annotations
 
@@ -34,6 +38,8 @@ from pathlib import Path
 
 from flask import Flask, Response, jsonify, render_template, request, send_file
 from werkzeug.security import check_password_hash, generate_password_hash
+
+from triage import AI_LABEL, load_triage
 
 UI_DIR = Path(__file__).resolve().parent / "ui"
 API_LIMIT_DEFAULT = 500
@@ -184,6 +190,7 @@ def create_app(
     scan_manager=None,
     baseline_path: str | None = None,
     site_name: str = "",
+    analyst_file: str | None = None,
 ) -> Flask:
     if not allow_no_auth and not (user and password_hash):
         raise ValueError("dashboard credentials required (or allow_no_auth for the lab)")
@@ -238,8 +245,9 @@ def create_app(
         scan = (scan_manager.config() if scan_manager else
                 {"enabled": False, "reason": "Scanning is turned off here. Passive sensors never send "
                  "traffic. Run the console on your assessment host with SCAN_ENABLED=1 to scan."})
+        ai = {"enabled": bool(analyst_file), "label": AI_LABEL}
         return jsonify({"site": site_name, "user": current_user(), "alert_info": ALERT_INFO,
-                        "severities": SEVERITIES, "scan": scan})
+                        "severities": SEVERITIES, "scan": scan, "ai": ai})
 
     @app.get("/api/alerts")
     def api_alerts():
@@ -250,6 +258,14 @@ def create_app(
         alerts = read_alerts(files)
         body = {**summarize(alerts), "alerts": alerts[:limit], "baseline": baseline_status(baseline_path),
                 "generated": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+        return Response(json.dumps(body, default=str), mimetype="application/json")
+
+    # ------------------------------------------------------------ AI triage
+    @app.get("/api/triage")
+    def api_triage():
+        if not analyst_file:
+            return jsonify({"enabled": False, "available": False, "incidents": {}, "refs": {}, "scans": {}})
+        body = {"enabled": True, "label": AI_LABEL, **load_triage(analyst_file, read_alerts(files))}
         return Response(json.dumps(body, default=str), mimetype="application/json")
 
     # ------------------------------------------------------------- scanning
@@ -397,9 +413,12 @@ def main(argv: list[str]) -> int:
         print("WARNING: serving plain HTTP. Set DASHBOARD_TLS_CERT/KEY or put a TLS reverse proxy in front.",
               file=sys.stderr)
 
+    analyst_file = None
+    if os.environ.get("ANALYST_ENABLED") == "1":
+        analyst_file = os.environ.get("ANALYST_ENRICHED_FILE", "/var/log/ics-analyst/enriched.jsonl")
     app = create_app(user=user, password_hash=password_hash, allow_no_auth=allow_no_auth,
                      scan_manager=scan_manager, baseline_path=os.environ.get("BASELINE_PATH"),
-                     site_name=os.environ.get("SITE_NAME", ""))
+                     site_name=os.environ.get("SITE_NAME", ""), analyst_file=analyst_file)
     app.run(host=os.environ.get("DASHBOARD_BIND", "0.0.0.0"),
             port=int(os.environ.get("DASHBOARD_PORT", "8080")),
             ssl_context=ssl_context, threaded=True, debug=False)

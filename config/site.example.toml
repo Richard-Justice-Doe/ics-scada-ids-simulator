@@ -75,3 +75,17 @@ webhook_format = "slack"        # slack | teams | generic
 # webhook_url: set ICS_WEBHOOK_URL in the environment instead
 syslog_host = ""                # e.g. your SIEM / Wazuh manager
 syslog_port = 514
+
+# Offline AI analyst (advisory only; runs on a separate host, never the sensor).
+# Environment variables (ANALYST_*, OLLAMA_URL) override these. See docs/AI_ANALYST.md.
+[analyst]
+enabled = false
+model = "qwen2.5:7b-instruct"
+model_digest = ""               # "sha256:<64 hex>" printed by the ai-setup profile
+embed_model = "nomic-embed-text"
+embed_digest = ""
+allow_unpinned = false
+ollama_url = "http://ollama:11434"
+correlation_window = 30         # seconds between alerts of one incident
+max_input_chars = 6000          # cap on the text sent to the model per request
+field_max_chars = 200           # cap per device-controlled field (banner, hostname...)

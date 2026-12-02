@@ -1,0 +1,164 @@
+# Assessment stack for a real network: scan console, canary and AI analyst.
+#
+# Runs on the same host as sensor/ (home / pilot setup) or on its own host.
+# The passive sensor stays in sensor/ and keeps sending nothing; everything
+# that transmits (scanner, canary) lives here.
+#
+#   cp .env.example .env        # fill in LAN, IPs, login, TLS (see docs/REAL_DEPLOYMENT.md)
+#   docker compose --profile ai-setup run --rm ollama-pull   # once, needs internet
+#   docker compose up -d --build
+#
+# Parts:
+#   console  : web UI + scanner on the host network (so the scanner sees the real
+#              LAN, ARP table and MAC vendors). Login and TLS required.
+#   canary   : decoy on an unused LAN address (macvlan). Any connection = CRITICAL.
+#   ollama   : local LLM server, only on `ai-internal` (no internet, no LAN).
+#   analyst  : advisory AI triage of sensor + canary alerts and scan results.
+
+name: ics-assessment
+
+services:
+  console:
+    build:
+      context: ..
+      dockerfile: console/Dockerfile
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      SITE_NAME: ${SITE_NAME:-ICS / OT network}
+      DASHBOARD_BIND: ${CONSOLE_BIND:?set CONSOLE_BIND to this host's LAN IP}
+      DASHBOARD_PORT: ${CONSOLE_PORT:-8443}
+      DASHBOARD_USER: ${CONSOLE_USER:?set CONSOLE_USER}
+      DASHBOARD_PASSWORD_HASH: ${CONSOLE_PASSWORD_HASH:-}
+      DASHBOARD_TLS_CERT: /etc/ics/tls/console.crt
+      DASHBOARD_TLS_KEY: /etc/ics/tls/console.key
+      # Sensor alerts (same host) + canary + AI-raised alerts. Missing files are skipped.
+      DASHBOARD_ALERT_FILES: >-
+        /var/log/ics/alerts.jsonl /var/log/ics/suricata-alerts.jsonl
+        /var/log/ics-canary/alerts.jsonl /var/log/ics-analyst/ai_alerts.jsonl
+      BASELINE_PATH: /var/log/ics/baseline.json
+      # Scanning: only the networks listed here, nothing else (no "auto" outside the lab).
+      SCAN_ENABLED: "1"
+      SCAN_ALLOWED_SCOPES: ${SCAN_ALLOWED_SCOPES:?set SCAN_ALLOWED_SCOPES, e.g. 192.168.1.0/24}
+      SCAN_DEFAULT_SCOPE: ${SCAN_ALLOWED_SCOPES}
+      SCAN_INVENTORY: /etc/ics/inventory.toml
+      SCAN_MAX_SECONDS: ${SCAN_MAX_SECONDS:-3600}
+      ANALYST_ENABLED: "1"
+      ANALYST_ENRICHED_FILE: /var/log/ics-analyst/enriched.jsonl
+    volumes:
+      - ${SENSOR_LOG_DIR:-../sensor/logs/ics}:/var/log/ics:ro
+      - ./logs/canary:/var/log/ics-canary:ro
+      - ./logs/analyst:/var/log/ics-analyst:ro
+      - ./inventory.toml:/etc/ics/inventory.toml:ro
+      - ./tls:/etc/ics/tls:ro
+      - console-data:/var/lib/ics-console
+
+  # Decoy on an unused LAN IP. Nothing legitimate talks to it, so any
+  # connection is an intruder or a scan. Note: with macvlan the host itself
+  # cannot reach this IP; test it from another device on the LAN.
+  canary:
+    build:
+      context: ..
+      dockerfile: honeypot/Dockerfile
+    restart: unless-stopped
+    networks:
+      lan:
+        ipv4_address: ${CANARY_IP:?set CANARY_IP to an unused LAN address}
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: "0"
+    environment:
+      PYTHONUNBUFFERED: "1"
+      CANARY_ALERT_LOG: /var/log/ics/alerts.jsonl
+      ICS_WEBHOOK_URL: ${ICS_WEBHOOK_URL:-}
+      ICS_WEBHOOK_FORMAT: ${ICS_WEBHOOK_FORMAT:-slack}
+    volumes:
+      - ./logs/canary:/var/log/ics
+
+  ollama:
+    image: ollama/ollama:0.6.8
+    restart: unless-stopped
+    networks: [ai-internal]
+    volumes:
+      - ollama-models:/root/.ollama
+    environment:
+      OLLAMA_HOST: "0.0.0.0:11434"
+      OLLAMA_KEEP_ALIVE: "30m"
+    # GPU (NVIDIA + nvidia-container-toolkit): uncomment for fast triage.
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices: [{driver: nvidia, count: all, capabilities: [gpu]}]
+
+  ollama-pull:
+    image: ollama/ollama:0.6.8
+    profiles: ["ai-setup"]
+    networks: [ai-setup]
+    volumes:
+      - ollama-models:/root/.ollama
+    environment:
+      ANALYST_MODEL: ${ANALYST_MODEL:-qwen2.5:7b-instruct}
+      ANALYST_EMBED_MODEL: ${ANALYST_EMBED_MODEL:-nomic-embed-text}
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        ollama serve >/dev/null 2>&1 & pid=$$!
+        sleep 3
+        ollama pull "$$ANALYST_MODEL" && ollama pull "$$ANALYST_EMBED_MODEL" && ollama list &&
+          echo "Digests to pin (sha256 of each model manifest):" &&
+          cd /root/.ollama/models/manifests/registry.ollama.ai && find . -type f -exec sha256sum {} +
+        status=$$?
+        kill $$pid
+        exit $$status
+
+  analyst:
+    build:
+      context: ..
+      dockerfile: analyst/Dockerfile
+    restart: unless-stopped
+    depends_on: [ollama]
+    networks: [ai-internal]
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      ANALYST_ENABLED: "1"
+      ANALYST_MODEL: ${ANALYST_MODEL:-qwen2.5:7b-instruct}
+      ANALYST_EMBED_MODEL: ${ANALYST_EMBED_MODEL:-nomic-embed-text}
+      # Required: the analyst refuses an unpinned model (ALLOW_UNPINNED=0).
+      ANALYST_MODEL_DIGEST: ${ANALYST_MODEL_DIGEST:-}
+      ANALYST_EMBED_DIGEST: ${ANALYST_EMBED_DIGEST:-}
+      ANALYST_ALLOW_UNPINNED: "0"
+      OLLAMA_URL: http://ollama:11434
+      ANALYST_ALERT_FILES: >-
+        /data/sensor/alerts.jsonl /data/sensor/suricata-alerts.jsonl /data/canary/alerts.jsonl
+    volumes:
+      - ${SENSOR_LOG_DIR:-../sensor/logs/ics}:/data/sensor:ro
+      - ./logs/canary:/data/canary:ro
+      - console-data:/data/console:ro
+      - ../docs/INCIDENT_RESPONSE.md:/data/docs/INCIDENT_RESPONSE.md:ro
+      - ./logs/analyst:/var/log/ics-analyst
+      - analyst-data:/var/lib/ics-analyst
+
+volumes:
+  console-data:
+  analyst-data:
+  ollama-models:
+
+networks:
+  # The canary's own address on the real LAN.
+  lan:
+    driver: macvlan
+    driver_opts:
+      parent: ${LAN_IFACE:?set LAN_IFACE, e.g. enp3s0}
+    ipam:
+      config:
+        - subnet: ${LAN_SUBNET:?set LAN_SUBNET, e.g. 192.168.1.0/24}
+          gateway: ${LAN_GATEWAY:?set LAN_GATEWAY, e.g. 192.168.1.1}
+  # AI: no gateway to the LAN or the internet.
+  ai-internal:
+    driver: bridge
+    internal: true
+  ai-setup:
+    driver: bridge

@@ -228,11 +228,13 @@ separate assessment host. See [scanner/README.md](scanner/README.md).
 
 | Goal | Use | Guide |
 | --- | --- | --- |
+| Run everything for real on one PC (home pilot, then company) | `sensor/` + `assessment/` (console, scanner, canary, AI) | [docs/REAL_DEPLOYMENT.md](docs/REAL_DEPLOYMENT.md) |
 | Detect intruders on an OT segment (passive) | `sensor/` stack: Zeek + ICSNPP, Suricata + ICS rules, this Modbus engine, pcap ring buffer | [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) |
 | Catch scanners/intruders with near-zero false positives | `honeypot/` canary on unused OT IPs | [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) |
 | Find vulnerable and unknown assets (active, scoped) | `scanner/` with NVD/KEV CVE cache and asset inventory | [scanner/README.md](scanner/README.md) |
 | Central alerting, endpoint monitoring | Wazuh rules + Sysmon guidance | [integrations/README.md](integrations/README.md) |
 | Respond to alerts | IR playbook | [docs/INCIDENT_RESPONSE.md](docs/INCIDENT_RESPONSE.md) |
+| Triage alerts with an offline AI suggestion (advisory only) | `analyst/` + local Ollama model, on a separate host | [docs/AI_ANALYST.md](docs/AI_ANALYST.md) |
 | Approve an active scan | Authorization form | [docs/SCAN_AUTHORIZATION_TEMPLATE.md](docs/SCAN_AUTHORIZATION_TEMPLATE.md) |
 
 Site settings (authorized writers, assets, safe ranges, maintenance windows,
@@ -259,6 +261,8 @@ shared/                     ics_config (lab), site_config, modbus parser, alerts
 monitor/                    detector (capture), engine (rules), baseline, report,
                             app.py + ui/ (web console), scan_runner.py (Scan now button)
 console/                    image for the web console with the scanner built in
+analyst/                    offline AI analyst: correlates alerts into incidents, local-LLM triage (advisory)
+assessment/                 real-network stack: console + scanner, canary, AI analyst
 honeypot/                   canary decoy
 sensor/                     production stack: Zeek, Suricata + ICS rules, eve bridge, pcap
 scanner/                    scoped assessment: discover, assess, CVE feed, inventory
