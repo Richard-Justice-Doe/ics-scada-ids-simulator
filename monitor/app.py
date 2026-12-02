@@ -17,7 +17,8 @@ Security:
 
 Other settings: DASHBOARD_ALERT_FILES, BASELINE_PATH, SITE_NAME, INCIDENTS_PATH
 (analyst/run.py output; enables the Incidents tab), REVIEWS_PATH (AI network
-reviews, shown on the Devices tab), SCANS_DIR (scan results to merge into the
+reviews, shown on the Devices tab), ANALYST_MEMORY_DIR (site notes and feedback on
+AI advice, given to the analyst; default: next to REVIEWS_PATH), SCANS_DIR (scan results to merge into the
 device list when scanning is off here; ICS_SITE_CONFIG/SCAN_INVENTORY give names),
 SCAN_ALLOWED_SCOPES (default "auto": private networks + networks this machine
 is on; set CIDRs to narrow or to allow other ranges), SCAN_DEFAULT_SCOPE,
@@ -40,8 +41,10 @@ from werkzeug.security import check_password_hash, generate_password_hash
 
 try:  # sensor image: shared/ is on PYTHONPATH
     from device_inventory import network_devices, summarize_devices
+    from site_memory import MemoryError_, SiteMemory
 except ImportError:  # console image: shared/ is a package under /app
     from shared.device_inventory import network_devices, summarize_devices
+    from shared.site_memory import MemoryError_, SiteMemory
 
 UI_DIR = Path(__file__).resolve().parent / "ui"
 API_LIMIT_DEFAULT = 500
@@ -215,12 +218,16 @@ def create_app(
     reviews_path: str | None = None,
     inventory_path: str | None = None,
     scans_dir: str | None = None,
+    memory_dir: str | None = None,
 ) -> Flask:
     if not allow_no_auth and not (user and password_hash):
         raise ValueError("dashboard credentials required (or allow_no_auth for the lab)")
     app = Flask(__name__, template_folder=str(UI_DIR), static_folder=str(UI_DIR), static_url_path="/ui")
     files = paths or alert_files()
     csrf_token = secrets.token_urlsafe(32)
+    if memory_dir is None and reviews_path:
+        memory_dir = os.path.dirname(os.path.abspath(reviews_path))
+    memory = SiteMemory(memory_dir) if memory_dir else None
 
     def current_user() -> str:
         auth = request.authorization
@@ -304,6 +311,54 @@ def create_app(
         reviews = read_incidents(reviews_path, sort_key="generated")
         return Response(json.dumps({"enabled": bool(reviews_path), "reviews": reviews[:20]}, default=str),
                         mimetype="application/json")
+
+    # ---------------------------------------------------------- site memory
+    # What engineers tell the analyst about this site. Given to the model with
+    # every review; it is never executed and the UI renders it as text.
+    def site_memory() -> SiteMemory:
+        if memory is None:
+            raise MemoryOff()
+        return memory
+
+    class MemoryOff(Exception):
+        pass
+
+    @app.errorhandler(MemoryOff)
+    def memory_off(_exc):
+        return error("Site notes are not set up on this console (no analyst data folder).", 404)
+
+    @app.errorhandler(MemoryError_)
+    def memory_input(exc):
+        return error(str(exc), 400)
+
+    @app.get("/api/notes")
+    def api_notes():
+        if memory is None:
+            return jsonify({"enabled": False, "notes": []})
+        return jsonify({"enabled": True, "notes": memory.notes()})
+
+    @app.post("/api/notes")
+    def api_note_add():
+        body = request.get_json(silent=True) or {}
+        note = site_memory().add_note(str(body.get("text", "")), current_user(), str(body.get("ip", "")))
+        return jsonify(note), 201
+
+    @app.post("/api/notes/<note_id>/delete")
+    def api_note_delete(note_id):
+        site_memory().delete_note(note_id, current_user())
+        return jsonify({"deleted": note_id})
+
+    @app.post("/api/feedback")
+    def api_feedback():
+        body = request.get_json(silent=True) or {}
+        record = site_memory().add_feedback(review_id=str(body.get("review_id", "")),
+                                            title=str(body.get("title", "")), verdict=str(body.get("verdict", "")),
+                                            note=str(body.get("note", "")), author=current_user())
+        return jsonify(record), 201
+
+    @app.get("/api/feedback")
+    def api_feedback_list():
+        return jsonify({"enabled": memory is not None, "feedback": memory.feedback()[:200] if memory else []})
 
     # ------------------------------------------------------------- scanning
     class ScanningDisabled(Exception):
@@ -477,7 +532,8 @@ def main(argv: list[str]) -> int:
                      incidents_path=os.environ.get("INCIDENTS_PATH"),
                      reviews_path=os.environ.get("REVIEWS_PATH"),
                      inventory_path=os.environ.get("SCAN_INVENTORY") or os.environ.get("ICS_SITE_CONFIG"),
-                     scans_dir=os.environ.get("SCANS_DIR"))
+                     scans_dir=os.environ.get("SCANS_DIR"),
+                     memory_dir=os.environ.get("ANALYST_MEMORY_DIR") or None)
     app.run(host=os.environ.get("DASHBOARD_BIND", "0.0.0.0"),
             port=int(os.environ.get("DASHBOARD_PORT", "8080")),
             ssl_context=ssl_context, threaded=True, debug=False)

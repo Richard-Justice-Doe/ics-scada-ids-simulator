@@ -38,6 +38,7 @@ cp ../config/site.example.toml site.toml   # assets, ranges, maintenance windows
 # Directories written by non-root containers (eve-bridge runs as uid 10001):
 sudo install -d -o 10001 logs/ics
 sudo install -d -o 10002 logs/analyst          # AI analyst output (uid 10002)
+sudo install -d -o 10001 memory                # site notes + feedback on AI advice (written by the console)
 sudo install -d logs/suricata logs/zeek captures tls scans
 # Dashboard password hash -> DASHBOARD_PASSWORD_HASH in .env
 docker compose build ics-detector

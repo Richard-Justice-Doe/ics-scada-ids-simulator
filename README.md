@@ -228,6 +228,25 @@ OLLAMA_MODEL= docker compose up -d analyst            # rule-based summaries onl
 
 One-off run over any alert log: `python -m analyst.run --once --alerts logs/monitor/alerts.jsonl --out incidents.jsonl --model qwen3:1.7b`
 
+### How the AI learns your site
+
+The model is never retrained, and nothing leaves the machine. Instead, every scan
+review is given what is already known about the site:
+
+- **Vetted fix guidance** ([analyst/fixguide.py](analyst/fixguide.py)). Each finding
+  is matched to a plant-safe guide entry with a first step for this week, a lasting
+  fix, what to check before changing anything, and the IEC 62443 / NIST / CIS
+  reference. The AI builds its advice from these entries, and the console shows them
+  under **Safe way to fix it**.
+- **Progress since the last scan.** Each scan is compared with the previous scan of
+  the same devices. The review lists what was fixed, what is new, what is still
+  open, and which devices appeared or stopped answering.
+- **Your notes and ratings.** On the Devices tab, add notes about the site or a
+  device (for example "192.168.1.1 is the ISP router"). Rate each recommendation
+  **Helpful** or **Not right**. The next review receives the notes and avoids advice
+  you marked wrong. These are stored in `ANALYST_MEMORY_DIR` (on Windows, in
+  `%LOCALAPPDATA%\ICS-Console\analyst`).
+
 ## The web console
 
 Open **http://localhost:8080**. It has three tabs:

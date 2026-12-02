@@ -5,7 +5,7 @@
 FROM python:3.11-slim-bookworm
 
 COPY analyst/ /app/analyst/
-COPY shared/device_inventory.py /app/shared/device_inventory.py
+COPY shared/device_inventory.py shared/site_memory.py /app/shared/
 
 RUN useradd --create-home --uid 10002 analyst \
     && mkdir -p /var/lib/ics-analyst && chown analyst /var/lib/ics-analyst

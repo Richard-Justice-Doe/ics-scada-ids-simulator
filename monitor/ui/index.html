@@ -105,6 +105,13 @@
           </div>
         </div>
         <p class="ai-source" id="review-source"></p>
+        <div class="progress-box" id="review-progress" hidden>
+          <p id="review-progress-line"></p>
+          <details id="review-progress-detail" hidden>
+            <summary>What changed</summary>
+            <ul class="steps small" id="review-progress-list"></ul>
+          </details>
+        </div>
         <p id="review-overview"></p>
         <ol class="priorities" id="review-priorities"></ol>
         <div id="review-obs-wrap" hidden>
@@ -114,6 +121,20 @@
       </div>
       <p class="hint" id="review-none" hidden>Run a scan on the <strong>Scan network</strong> tab to get an AI review of what to fix first.
         Vulnerabilities always come from the scanner and the NVD / CISA KEV data; the AI only ranks and explains them.</p>
+
+      <div class="card" id="notes-card" hidden>
+        <h2>What the AI knows about this site</h2>
+        <p class="hint">Notes you add here (and your Helpful / Not right ratings above) are given to the AI with every
+          review, so its advice fits your plant. Example: “192.168.1.1 is the ISP router, managed by the ISP” or
+          “The PLCs can only be patched in the August shutdown”. Stored only on this computer.</p>
+        <form class="note-form" id="note-form">
+          <input type="text" id="note-ip" placeholder="Device IP (optional)" aria-label="Device IP (optional)" maxlength="45">
+          <input type="text" id="note-text" placeholder="Write a note about the site or a device…" aria-label="Note" maxlength="500" required>
+          <button type="submit" class="secondary">Add note</button>
+        </form>
+        <ul class="note-list" id="note-list"></ul>
+        <p class="hint" id="note-empty">No notes yet.</p>
+      </div>
 
       <div class="toolbar">
         <input type="search" id="device-search" placeholder="Search by IP, name, vendor, CVE…" aria-label="Search devices">

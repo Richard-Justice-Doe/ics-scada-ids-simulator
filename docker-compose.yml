@@ -165,6 +165,8 @@ services:
       # Each finished console scan gets an AI "what to fix first" review.
       ANALYST_SCANS_DIR: /var/lib/ics-console/scans
       ANALYST_REVIEWS: /var/lib/ics-analyst/reviews.jsonl
+      # Site notes + feedback, written from the console and given to the model.
+      ANALYST_MEMORY_DIR: /var/lib/ics-console/memory
       ANALYST_INVENTORY: /etc/ics/inventory.toml
       BASELINE_PATH: /var/log/ics/baseline.json
       OLLAMA_URL: ${OLLAMA_URL:-http://host.docker.internal:11434}
@@ -198,6 +200,7 @@ services:
     environment:
       INCIDENTS_PATH: /var/lib/ics-analyst/incidents.jsonl
       REVIEWS_PATH: /var/lib/ics-analyst/reviews.jsonl
+      ANALYST_MEMORY_DIR: /var/lib/ics-console/memory
       SITE_NAME: "Lab: simulated 13.8 kV substation"
       # Lab only: no login, and the port is bound to 127.0.0.1 above.
       # Real deployments must set DASHBOARD_USER / DASHBOARD_PASSWORD_HASH.

@@ -140,6 +140,8 @@ $env:ANALYST_REVIEWS = Join-Path $DataDir "analyst\reviews.jsonl"
 $env:ANALYST_INVENTORY = if ($Inventory) { $env:SCAN_INVENTORY } else { "" }
 $env:INCIDENTS_PATH = $env:ANALYST_OUTPUT
 $env:REVIEWS_PATH = $env:ANALYST_REVIEWS
+# Site notes and Helpful / Not right feedback: given to the AI with every review.
+$env:ANALYST_MEMORY_DIR = Join-Path $DataDir "analyst"
 
 # --- Start --------------------------------------------------------------------
 $url = "http://${Bind}:$Port/#devices"
