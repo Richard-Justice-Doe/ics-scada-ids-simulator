@@ -20,6 +20,7 @@ Settings (flags override environment):
   ANALYST_REVIEWS       reviews.jsonl to append to
   ANALYST_INVENTORY     site.toml / inventory.toml with [[assets]] (names, unknown devices)
   BASELINE_PATH         the sensor's baseline.json (devices seen passively)
+  ANALYST_MEMORY_DIR    site memory (operator notes, feedback); default: next to the reviews
 """
 from __future__ import annotations
 
@@ -31,6 +32,7 @@ import sys
 import time
 
 from analyst.correlate import correlate, is_closed
+from analyst.memory import SiteMemory, compare_scans, previous_scan, site_knowledge
 from analyst.review import review_scan
 from analyst.summarize import DEFAULT_OLLAMA_URL, DEFAULT_TIMEOUT, OllamaClient, enrich
 
@@ -105,8 +107,13 @@ def _append(path: str, record: dict) -> None:
 
 
 def review_next_scan(scans_dir: str, reviews_out: str, client: OllamaClient | None, *, alert_files: list[str],
-                     baseline_path: str | None, inventory_path: str | None, reviewed: set[str]) -> str | None:
-    """Review the newest finished scan that has no review yet. Returns its id, or None."""
+                     baseline_path: str | None, inventory_path: str | None, reviewed: set[str],
+                     memory_dir: str | None = None) -> str | None:
+    """Review the newest finished scan that has no review yet. Returns its id, or None.
+
+    The review is given what the site already knows (notes, feedback, changes since the
+    previous scan of the same devices) and stores the fixed/new/still-open comparison.
+    """
     scans = finished_scans(scans_dir)
     todo = next((s for s in scans if s["meta"].get("id") and s["meta"]["id"] not in reviewed), None)
     if todo is None:
@@ -116,8 +123,13 @@ def review_next_scan(scans_dir: str, reviews_out: str, client: OllamaClient | No
                             scans=scans, assets=load_assets(inventory_path))
     log.info("Reviewing scan %s (%s): %d devices, %d findings", scan_id, todo["meta"].get("scope"),
              len(devices), len(todo["findings"]))
+    progress = compare_scans(todo, previous_scan(scans, todo))
+    known = site_knowledge(SiteMemory(memory_dir) if memory_dir else None, progress, devices)
+    if progress:
+        log.info("Scan %s vs %s: %d fixed, %d new, %d still open", scan_id, progress["compared_with"],
+                 progress["fixed_count"], progress["new_count"], progress["still_open"])
     started = time.monotonic()
-    record = review_scan(todo, devices, client)
+    record = review_scan(todo, devices, client, site_knowledge=known, progress=progress)
     if record.get("ai_error"):
         log.warning("Scan %s: AI review unavailable (%s); used rule-based review", scan_id, record["ai_error"])
     else:
@@ -145,6 +157,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--reviews-out", default=env("ANALYST_REVIEWS", "/var/lib/ics-analyst/reviews.jsonl"))
     p.add_argument("--inventory", default=env("ANALYST_INVENTORY", ""))
     p.add_argument("--baseline", default=env("BASELINE_PATH", ""))
+    p.add_argument("--memory-dir", default=env("ANALYST_MEMORY_DIR", ""),
+                   help="Site memory (notes, feedback). Default: the folder holding --reviews-out.")
     return p.parse_args(argv)
 
 
@@ -159,7 +173,8 @@ def main(argv: list[str] | None = None) -> int:
     done = done_ids(args.out)
     reviewed = done_ids(args.reviews_out) if args.scans_dir else set()
     review_kw = {"alert_files": alert_files, "baseline_path": args.baseline or None,
-                 "inventory_path": args.inventory or None, "reviewed": reviewed}
+                 "inventory_path": args.inventory or None, "reviewed": reviewed,
+                 "memory_dir": args.memory_dir or os.path.dirname(os.path.abspath(args.reviews_out))}
     if args.scans_dir:
         log.info("Network reviews: scans in %s -> %s", args.scans_dir, args.reviews_out)
     if args.once:

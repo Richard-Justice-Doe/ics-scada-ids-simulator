@@ -38,12 +38,15 @@ services:
       SCANS_DIR: /var/lib/ics-scans
       INCIDENTS_PATH: /var/lib/ics-analyst/incidents.jsonl
       REVIEWS_PATH: /var/lib/ics-analyst/reviews.jsonl
+      # Site notes + feedback on AI advice (written here, read by the analyst).
+      ANALYST_MEMORY_DIR: /var/lib/ics-memory
     volumes:
       - ./site.toml:/etc/ics/site.toml:ro
       - ./logs/ics:/var/log/ics
       - ${DASHBOARD_TLS_DIR:-./tls}:/etc/ics/tls:ro
       - ./scans:/var/lib/ics-scans:ro
       - ./logs/analyst:/var/lib/ics-analyst:ro
+      - ./memory:/var/lib/ics-memory
 
   # AI analyst: incident summaries and "what to fix first" scan reviews, using an
   # Ollama server reached over the MANAGEMENT network (OLLAMA_URL in .env). Advisory
@@ -60,6 +63,7 @@ services:
       ANALYST_OUTPUT: /var/lib/ics-analyst/incidents.jsonl
       ANALYST_SCANS_DIR: /var/lib/ics-scans
       ANALYST_REVIEWS: /var/lib/ics-analyst/reviews.jsonl
+      ANALYST_MEMORY_DIR: /var/lib/ics-memory
       ANALYST_INVENTORY: /etc/ics/site.toml
       BASELINE_PATH: /var/log/ics/baseline.json
     volumes:
@@ -67,6 +71,7 @@ services:
       - ./logs/ics:/var/log/ics:ro
       - ./scans:/var/lib/ics-scans:ro
       - ./logs/analyst:/var/lib/ics-analyst
+      - ./memory:/var/lib/ics-memory:ro
 
   # Signature IDS: ET Open + local ICS rules (Modbus/DNP3 app-layer enabled).
   suricata:

@@ -100,7 +100,7 @@
       b.setAttribute("aria-selected", String(on));
     });
     for (const panel of TABS) $(`panel-${panel}`).hidden = panel !== name;
-    if (name === "devices") loadDevices();
+    if (name === "devices") { loadDevices(); loadNotes(); }
     if (name === "scan" && meta && meta.scan.enabled) {
       pollScan();
       // Show the latest finished scan straight away instead of an empty page.
@@ -312,14 +312,109 @@
     const badge = $("tab-device-count");
     badge.hidden = !s.total;
     badge.textContent = String(s.total || 0);
-    renderReview((rev && rev.reviews || [])[0]);
+    const latest = (rev && rev.reviews || [])[0];
+    const key = latest ? `${latest.id}|${latest.generated}` : "";
+    if (key !== shownReview) {  // re-render only when a new review arrives, so typing is not wiped
+      shownReview = key;
+      renderReview(latest);
+    }
     renderDevices();
+  }
+
+  let shownReview = null;
+  let notesLoaded = false;
+
+  function renderProgress(pr) {
+    $("review-progress").hidden = !pr;
+    if (!pr) return;
+    const parts = [`${pr.fixed_count} fixed`, `${pr.new_count} new`, `${pr.still_open} still open`];
+    if ((pr.new_devices || []).length) parts.push(`${pr.new_devices.length} new device(s)`);
+    if ((pr.missing_devices || []).length) parts.push(`${pr.missing_devices.length} device(s) no longer answering`);
+    $("review-progress-line").textContent =
+      `Since the previous scan (${localTime(pr.compared_finished)}): ${parts.join(", ")}.`;
+    const items = [
+      ...(pr.fixed || []).map((f) => `Fixed: ${f.title} on ${f.host}${f.port ? `:${f.port}` : ""}`),
+      ...(pr.new || []).map((f) => `New: ${f.title} on ${f.host}${f.port ? `:${f.port}` : ""}`),
+      ...(pr.new_devices || []).map((ip) => `New device: ${ip}`),
+      ...(pr.missing_devices || []).map((ip) => `No longer answering: ${ip}`),
+    ];
+    $("review-progress-detail").hidden = !items.length;
+    $("review-progress-list").replaceChildren(...items.map((t) => el("li", { text: t })));
+  }
+
+  function guideBlock(g, refs) {
+    if (!g) return null;
+    const box = el("details", { class: "guide" }, el("summary", { text: "Safe way to fix it" }),
+      el("p", {}, el("strong", { text: "This week: " }), document.createTextNode(g.first_step || "")),
+      el("p", {}, el("strong", { text: "Lasting fix: " }), document.createTextNode(g.lasting_fix || "")),
+      el("p", {}, el("strong", { text: "Check first: " }), document.createTextNode(g.check_first || "")));
+    if ((refs || []).length) box.append(el("p", { class: "muted small", text: `Standards: ${refs.join("; ")}` }));
+    return box;
+  }
+
+  function feedbackBlock(reviewId, title) {
+    const wrap = el("div", { class: "feedback" });
+    const note = el("input", { type: "text", maxlength: "500", placeholder: "What is wrong? (optional, helps the AI)",
+      "aria-label": "Feedback note", hidden: true });
+    const status = el("span", { class: "muted small" });
+    const send = async (verdict) => {
+      try {
+        await api("/api/feedback", { method: "POST",
+          body: JSON.stringify({ review_id: reviewId, title, verdict, note: note.value }) });
+        wrap.replaceChildren(el("span", { class: "muted small",
+          text: verdict === "helpful" ? "Thanks: marked helpful." : "Thanks: the AI will avoid this advice in future reviews." }));
+      } catch (e) { status.textContent = e.message; }
+    };
+    const good = el("button", { type: "button", class: "secondary mini", text: "Helpful" });
+    const bad = el("button", { type: "button", class: "secondary mini", text: "Not right" });
+    const sendBad = el("button", { type: "button", class: "secondary mini", text: "Send", hidden: true });
+    good.addEventListener("click", () => send("helpful"));
+    bad.addEventListener("click", () => { note.hidden = false; sendBad.hidden = false; bad.hidden = true; note.focus(); });
+    sendBad.addEventListener("click", () => send("wrong"));
+    wrap.append(good, bad, note, sendBad, status);
+    return wrap;
+  }
+
+  async function loadNotes(force = false) {
+    if (notesLoaded && !force) return;
+    let data;
+    try { data = await api("/api/notes"); } catch (_) { return; }
+    notesLoaded = true;
+    $("notes-card").hidden = !data.enabled;
+    const notes = data.notes || [];
+    $("note-empty").hidden = notes.length > 0;
+    $("note-list").replaceChildren(...notes.map((n) => {
+      const del = el("button", { type: "button", class: "secondary mini", text: "Delete" });
+      del.addEventListener("click", async () => {
+        try {
+          await api(`/api/notes/${encodeURIComponent(n.id)}/delete`, { method: "POST", body: "{}" });
+          loadNotes(true);
+        } catch (e) { toast(e.message); }
+      });
+      return el("li", {},
+        el("div", {}, n.ip ? el("strong", { text: `${n.ip}: ` }) : null, document.createTextNode(n.text)),
+        el("div", { class: "note-meta" }, el("span", { class: "muted small", text: `${n.author || ""} · ${timeAgo(n.created)}` }), del));
+    }));
+  }
+
+  async function addNote(e) {
+    e.preventDefault();
+    const text = $("note-text").value.trim();
+    if (!text) return;
+    try {
+      await api("/api/notes", { method: "POST", body: JSON.stringify({ text, ip: $("note-ip").value.trim() }) });
+      $("note-text").value = "";
+      $("note-ip").value = "";
+      toast("Note saved. The AI will use it in the next review.");
+      loadNotes(true);
+    } catch (err) { toast(err.message); }
   }
 
   function renderReview(r) {
     $("review-card").hidden = !r;
     $("review-none").hidden = Boolean(r);
     if (!r) return;
+    renderProgress(r.progress);
     $("review-sub").textContent =
       `Scan of ${r.scope || "?"}, finished ${localTime(r.scan_finished)}  ·  ${r.findings_reviewed} findings reviewed`;
     const src = $("review-source");
@@ -341,6 +436,9 @@
       if ((p.cves || []).length) meta.push(`CVEs: ${p.cves.join(", ")}`);
       meta.push(`Findings: ${(p.findings || []).map((f) => f.id).join(", ")}`);
       li.append(el("p", { class: "muted small", text: meta.join("  ·  ") }));
+      const guide = guideBlock(p.guide, p.references);
+      if (guide) li.append(guide);
+      li.append(feedbackBlock(r.id, p.title || ""));
       return li;
     }));
     const obs = r.observations || [];
@@ -984,6 +1082,7 @@
     $("live").addEventListener("change", () => { if ($("live").checked) loadAlerts(); });
     $("more").addEventListener("click", () => { shown += PAGE; renderAlerts(); });
     $("device-search").addEventListener("input", (e) => { deviceQuery = e.target.value.trim().toLowerCase(); renderDevices(); });
+    $("note-form").addEventListener("submit", addNote);
 
     try {
       meta = await api("/api/meta");

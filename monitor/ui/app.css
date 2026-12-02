@@ -344,3 +344,19 @@ dialog::backdrop { background: rgba(10, 16, 24, .55); }
 .priority.sev-LOW { border-left-color: var(--low); }
 .priority-head { display: flex; gap: .6rem; align-items: center; flex-wrap: wrap; }
 .priority p { margin: .4rem 0 0; overflow-wrap: anywhere; }
+
+/* Site memory: progress, fix guide, feedback, notes */
+.progress-box { background: var(--info-bg); border-radius: 8px; padding: .55rem .8rem; margin: .7rem 0 0; }
+.progress-box p { margin: 0; font-weight: 600; }
+.progress-box summary, .guide summary { cursor: pointer; font-size: .85rem; color: var(--brand); margin-top: .3rem; }
+.guide { margin-top: .4rem; }
+.guide p { font-size: .9rem; }
+.feedback { display: flex; gap: .4rem; align-items: center; flex-wrap: wrap; margin-top: .5rem; }
+.feedback input { flex: 1 1 220px; }
+button.mini { padding: .2rem .6rem; font-size: .8rem; }
+.note-form { display: flex; gap: .5rem; flex-wrap: wrap; margin: .5rem 0; }
+.note-form #note-ip { flex: 0 1 170px; }
+.note-form #note-text { flex: 1 1 300px; }
+.note-list { list-style: none; padding: 0; margin: .5rem 0 0; display: flex; flex-direction: column; gap: .4rem; }
+.note-list li { border: 1px solid var(--border); border-radius: 8px; padding: .5rem .7rem; overflow-wrap: anywhere; }
+.note-meta { display: flex; gap: .6rem; align-items: center; justify-content: space-between; margin-top: .3rem; }
