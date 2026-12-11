@@ -9,6 +9,8 @@ RUN pip install --no-cache-dir -r /app/requirements.txt
 COPY shared/ /app/shared/
 COPY scanner/ /app/scanner/
 COPY monitor/app.py monitor/scan_runner.py /app/
+# The sensor's Modbus detection engine, for passive analysis of uploaded traffic captures.
+COPY monitor/engine.py monitor/baseline.py /app/
 COPY monitor/ui/ /app/ui/
 
 # Web-facing: run unprivileged. Scans use plain TCP connects (no raw sockets).

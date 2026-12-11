@@ -41,6 +41,11 @@ SMB = _finding("10.0.0.99", "MEDIUM", "SMB file sharing reachable", port=445)
     ("SMB file sharing reachable", 445, "smb"),
     ("NetBIOS name service reachable", 137, "netbios"),
     ("Unknown device (not in inventory)", 0, "unknown-device"),
+    ("Modbus writes seen (no approved-writer list to check against)", 502, "ot-commands"),
+    ("Controller program or mode command seen (UMAS)", 502, "ot-commands"),
+    ("Industrial device talks to the internet", 502, "internet-outbound"),
+    ("Industrial protocol used from the internet", 502, "internet-inbound"),
+    ("Modbus scanning pattern (many error replies)", 502, "ot-recon"),
     ("Something nobody has heard of", 9, None),
 ])
 def test_guide_matches_most_specific_entry(title, port, key):
@@ -198,3 +203,13 @@ def test_notes_disabled_without_analyst_folder(tmp_path):
     (tmp_path / "a.jsonl").write_text("")
     client = create_app([str(tmp_path / "a.jsonl")], allow_no_auth=True).test_client()
     assert client.get("/api/notes").get_json() == {"enabled": False, "notes": []}
+
+
+def test_captures_are_compared_only_with_captures():
+    scan = _scan("20261101T000000Z-aaaaaa", [MODBUS, KEV], ["10.0.0.10"])
+    cap = _scan("20261123T000000Z-bbbbbb", [MODBUS], ["10.0.0.10"])
+    cap["meta"]["kind"] = "capture"
+    assert previous_scan([cap, scan], cap) is None  # a capture would otherwise "fix" the KEV finding
+    later = _scan("20261124T000000Z-cccccc", [MODBUS], ["10.0.0.10"])
+    later["meta"]["kind"] = "capture"
+    assert previous_scan([later, cap, scan], later) is cap

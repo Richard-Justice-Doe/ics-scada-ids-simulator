@@ -166,8 +166,13 @@ def build_devices(*, baseline: dict | None = None, alerts: list[dict] | None = N
             if not ip:
                 continue
             d = device(ip)
-            d["seen_by"].add("scan")
-            seen(d, meta.get("finished"))
+            passive = meta.get("kind") == "capture"
+            d["seen_by"].add("capture" if passive else "scan")
+            seen(d, record.get("last_seen") if passive else meta.get("finished"))
+            for peer in record.get("talks_to") or []:  # conversations seen in a traffic capture
+                if (other := _ip(peer)):
+                    d["talks_to"].add(other)
+                    device(other)["talks_to"].add(ip)
             if d["scan_id"] is not None:
                 continue  # a newer scan already described this device
             d.update({
@@ -227,6 +232,6 @@ def summarize_devices(devices: list[dict]) -> dict:
         "unknown": sum(d["unknown"] for d in devices),
         "with_high_risk": sum(d["worst"] in ("CRITICAL", "HIGH") for d in devices),
         "kev": sum(d["kev"] for d in devices),
-        "never_scanned": sum(d["scan_id"] is None and not d["not_seen"] for d in devices),
+        "never_scanned": sum("scan" not in d["seen_by"] and not d["not_seen"] for d in devices),
         "not_seen": sum(d["not_seen"] for d in devices),
     }

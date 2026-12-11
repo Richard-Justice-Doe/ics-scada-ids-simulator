@@ -205,6 +205,26 @@ On first run it creates a Python environment, asks you to choose a console passw
 - Discovery uses Windows' own ARP table and ping (no admin rights needed). Run it from a laptop
   plugged into the segment you assess: devices behind firewalls or routers may not answer.
 
+### Plants that do not allow scanning: analyse a traffic capture
+
+On the **Scan network** tab, **Analyse a traffic capture** accepts a `.pcap` or `.pcapng` file.
+Record it with Wireshark, `dumpcap` or `tcpdump` on a switch mirror (SPAN) port or a tap. Nothing
+is sent to the network ([scanner/capture.py](scanner/capture.py)). The analysis finds:
+
+- every device that sent traffic, with its MAC address and the services it answered on;
+- who talks to whom, and which hosts send Modbus requests to each controller;
+- Modbus writes, controller engineering commands (UMAS), restarts, scanning and floods,
+  using the passive sensor's detection engine;
+- industrial devices that talk to the internet, and industrial protocols reached from it.
+
+Results appear like a scan's: on the Devices tab, in the downloadable report, and in the AI review.
+A capture is compared only with earlier captures, because it shows only what was active while it
+ran. Add `[clients] authorized_writers` to the `-Inventory` site.toml so writes from any other host
+are flagged as unauthorized. Without that list, every writer is listed for you to confirm.
+
+The uploaded file is deleted after analysis. Its SHA-256 hash is recorded in the audit log.
+`CAPTURE_MAX_MB` (default 1024) limits the upload size.
+
 ## AI incident summaries (optional, local Ollama)
 
 The `analyst` service ([analyst/](analyst/)) groups related alerts into incidents

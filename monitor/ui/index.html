@@ -251,6 +251,42 @@
           </div>
         </div>
 
+        <form id="capture-form" class="card" autocomplete="off" novalidate>
+          <h2>Analyse a traffic capture (no scanning)</h2>
+          <p class="muted">For plants that do not allow scanning. Record traffic from a switch <strong>mirror (SPAN) port</strong>
+            or tap with Wireshark or tcpdump, then upload the file here. The console finds every device that was active, what it
+            talks to, who writes to the controllers, and anything that reaches the internet. <strong>Nothing is sent to the
+            network.</strong> The file stays on this computer and is deleted once it has been analysed.</p>
+          <div class="capture-grid">
+            <label class="field">
+              <span class="field-label">1. Capture file</span>
+              <input type="file" id="capture-file" accept=".pcap,.pcapng,.cap">
+              <span class="field-help">.pcap or .pcapng. Longer captures (an hour or a full shift) show more devices.</span>
+            </label>
+            <label class="field">
+              <span class="field-label">2. Approval / ticket number</span>
+              <input id="capture-ticket" maxlength="64" placeholder="e.g. CHG-1234">
+              <span class="field-help">Saved with the results.</span>
+            </label>
+          </div>
+          <label class="check confirm"><input type="checkbox" id="capture-authorized">
+            <span>I confirm I am <strong>authorized</strong> to analyse this network traffic.</span></label>
+          <p class="form-error" id="capture-error" role="alert" hidden></p>
+          <div class="capture-actions">
+            <button type="submit" id="capture-btn" class="primary" disabled>Analyse capture</button>
+            <span class="field-help" id="capture-help">Choose a file, enter the ticket number and tick the box.</span>
+          </div>
+          <details class="small">
+            <summary>How do I record a capture?</summary>
+            <ul class="steps">
+              <li>Ask the network team to mirror the control-network switch ports (or the uplink) to a free port, and plug this laptop in there.</li>
+              <li>Wireshark: choose that network adapter, start capturing, wait (an hour is good), stop, then <em>File &gt; Save As &gt; pcapng</em>.</li>
+              <li>Command line: <code>dumpcap -i &lt;adapter&gt; -a duration:3600 -w plant.pcapng</code> (Windows, ships with Wireshark) or <code>tcpdump -i eth1 -w plant.pcap</code> (Linux).</li>
+              <li>Recording only listens; it does not affect the plant.</li>
+            </ul>
+          </details>
+        </form>
+
         <div class="card" id="results-card" hidden>
           <div class="results-head">
             <div>

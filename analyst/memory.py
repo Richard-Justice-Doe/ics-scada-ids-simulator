@@ -36,12 +36,16 @@ def _hosts(scan: dict) -> set:
 
 
 def previous_scan(scans: list[dict], current: dict) -> dict | None:
-    """The newest finished scan older than `current` that covered the same scope or any of the same devices."""
+    """The newest finished scan of the same kind (scan / capture), older than `current`, that covered the
+    same scope or any of the same devices."""
     cur_id = current["meta"].get("id", "")
+    cur_kind = current["meta"].get("kind", "scan")
     cur_hosts = _hosts(current)
     for scan in scans:  # newest first
         if scan["meta"].get("id", "") >= cur_id:
             continue
+        if scan["meta"].get("kind", "scan") != cur_kind:
+            continue  # a capture sees only what was active: comparing it with a scan would invent "fixes"
         if scan["meta"].get("scope") == current["meta"].get("scope") or _hosts(scan) & cur_hosts:
             return scan
     return None

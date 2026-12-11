@@ -76,6 +76,33 @@ GUIDES: tuple[Guide, ...] = (
           "conduit; enable the controller's access-protection / CPU password where supported.",
           "Confirm which engineering tools and HMIs use this protocol before blocking it.",
           "IEC 62443-3-3 SR 5.1, SR 1.1; NIST SP 800-82r3"),
+    # ------------------------------------------------- seen in traffic captures
+    Guide("internet-inbound", r"used from the internet",
+          "Block the port at the site firewall now; this controller is reachable from anywhere.",
+          "Provide remote access only through a VPN or DMZ jump host with MFA; nothing on the internet should "
+          "reach industrial protocols directly.",
+          "Check whether a vendor or integrator uses this path for remote support, and give them the jump host "
+          "instead before blocking.",
+          "IEC 62443-3-3 SR 5.1, SR 1.13; CISA remote access guidance"),
+    Guide("internet-outbound", r"talks to the internet",
+          "Find out what the traffic is (vendor cloud, updates, remote support) from the addresses involved.",
+          "Route needed services through the DMZ (update server, historian replica) and block direct internet "
+          "access from the control network.",
+          "Confirm with operations which cloud or vendor services are in use before blocking anything.",
+          "IEC 62443-3-3 SR 5.1, SR 5.2; NIST SP 800-82r3 5.2"),
+    Guide("ot-commands", r"Modbus writes? |engineering command|program or mode command|restart communications|"
+                         r"listen-only|diagnostics command|outside its safe range",
+          "Ask operations whether this was planned work by an approved engineer or HMI; if not, treat it as an "
+          "incident and keep the capture as evidence.",
+          "Allow writes and engineering commands only from approved hosts at an industrial firewall, and list "
+          "those hosts as authorized_writers in site.toml so the sensor alerts on any other writer.",
+          "Check the source host's owner and whether a maintenance window was open at that time.",
+          "IEC 62443-3-3 SR 2.1, SR 5.1; MITRE ATT&CK for ICS T0855, T0843, T0816"),
+    Guide("ot-recon", r"scanning pattern|identification read|request flood",
+          "Identify the source host and its owner; isolate it if it is not an approved scanner or tool.",
+          "Allow Modbus only from known clients and keep the passive sensor alerting on new clients.",
+          "Check whether an approved vulnerability scan or a misconfigured HMI was running at the time.",
+          "MITRE ATT&CK for ICS T0846, T0888, T0814; IEC 62443-3-3 SR 5.1"),
     Guide("identity", r"Device identity disclosed",
           "Usually acceptable once the device is reachable only from trusted hosts.",
           "Restrict access to the device (the identity read cannot normally be turned off).",

@@ -15,6 +15,9 @@ Server-side checks:
   * the user must tick "I am authorized" and give a ticket number;
   * only one scan runs at a time. There is no time limit unless an
     administrator sets SCAN_MAX_SECONDS (a scan can always be stopped).
+
+Uploaded traffic captures (start_capture) run scanner/capture.py the same way
+and produce the same result folder, but send nothing to the network.
 """
 from __future__ import annotations
 
@@ -22,6 +25,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import subprocess
 import sys
 import threading
@@ -37,6 +41,9 @@ SCAN_ID_RE = re.compile(r"^\d{8}T\d{6}Z-[0-9a-f]{6}$")
 LOG_LINES = 400
 PROFILE_NAMES = ("all", "standard", "thorough")
 SEVERITY_ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4}
+CAPTURE_EXTENSIONS = (".pcap", ".pcapng", ".cap")
+CAPTURE_MAGICS = {b"\xd4\xc3\xb2\xa1", b"\xa1\xb2\xc3\xd4", b"\x4d\x3c\xb2\xa1", b"\xa1\xb2\x3c\x4d",
+                  b"\x0a\x0d\x0d\x0a"}
 
 
 class ScanError(Exception):
@@ -234,25 +241,85 @@ class ScanManager:
                 cmd += ["--cve-cache", self.cve_cache]
 
             meta = {
-                "id": scan_id, "status": "running", "scope": str(scope),
+                "id": scan_id, "status": "running", "kind": "scan", "scope": str(scope),
                 "addresses": sum(1 for _ in scope.hosts()),  # usable addresses, as the scanner counts them
                 "ticket": ticket, "operator": operator, "gentle": gentle, "modbus_probe": modbus_probe,
                 "profile": profile,
                 "started": _utc(), "finished": None, "returncode": None, "summary": None,
             }
-            self._current = meta
-            self._log = deque(maxlen=LOG_LINES)
-            self._write_meta(scan_dir, meta)
+            return self._launch(scan_dir, cmd, meta)
 
-            env = {**os.environ, "PYTHONPATH": os.pathsep.join(
-                p for p in (self.scanner_home, os.environ.get("PYTHONPATH", "")) if p)}
-            self._proc = subprocess.Popen(
-                cmd, cwd=scan_dir, env=env, text=True, bufsize=1,
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            )
-            threading.Thread(target=self._watch, args=(self._proc, scan_dir, meta, self._log),
-                             name=f"scan-{scan_id}", daemon=True).start()
-            return dict(meta)
+    def start_capture(self, upload, *, ticket: str, authorized: bool, operator: str) -> dict:
+        """Analyse an uploaded pcap/pcapng passively (scanner/capture.py). Nothing is sent to the network.
+
+        `upload` is a werkzeug FileStorage. The file is stored inside the result folder under a fixed
+        name and deleted when the analysis ends; only the results are kept.
+        """
+        if not authorized:
+            raise ScanError("Tick the box to confirm you are authorized to analyse this traffic.")
+        ticket = (ticket or "").strip()
+        if not TICKET_RE.match(ticket):
+            raise ScanError("Enter the approval / ticket number (letters, numbers and - _ . : / # only).")
+        filename = Path(str(getattr(upload, "filename", "") or "")).name
+        if not filename:
+            raise ScanError("Choose a capture file (.pcap or .pcapng).")
+        if not filename.lower().endswith(CAPTURE_EXTENSIONS):
+            raise ScanError("Choose a .pcap, .pcapng or .cap file (save the capture from Wireshark or tcpdump).")
+        name = re.sub(r"[^\w.\- ()]", "_", filename)[:120]
+        with self._lock:
+            if self._current and self._current["status"] == "running":
+                raise ScanError("A scan or capture analysis is already running. Wait for it to finish.", 409)
+            scan_id = f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{secrets.token_hex(3)}"
+            scan_dir = self.output_dir / scan_id
+            scan_dir.mkdir(parents=True)
+            pcap = scan_dir / "capture.pcap"
+            try:
+                upload.save(str(pcap))
+                with open(pcap, "rb") as handle:
+                    head = handle.read(4)
+                if head not in CAPTURE_MAGICS:
+                    raise ScanError("That file is not a pcap or pcapng capture. In Wireshark use "
+                                    "File > Save As and choose pcapng.")
+            except BaseException:
+                shutil.rmtree(scan_dir, ignore_errors=True)
+                raise
+            size = pcap.stat().st_size
+            cmd = [
+                self.python, "-m", "scanner.capture", "--pcap", str(pcap), "--name", name,
+                "--ticket", ticket, "--operator", operator,
+                "--jsonl", str(scan_dir / "findings.jsonl"),
+                "--markdown", str(scan_dir / "assessment.md"),
+                "--devices-json", str(scan_dir / "devices.json"),
+                "--alerts-jsonl", str(scan_dir / "alerts.jsonl"),
+                "--audit-log", str(self.output_dir / "audit.jsonl"),
+                "--delete-after",
+            ]
+            if self.inventory:
+                cmd += ["--inventory", self.inventory, "--site-config", self.inventory]
+            if self.cve_cache and os.path.exists(self.cve_cache):
+                cmd += ["--cve-cache", self.cve_cache]
+            meta = {
+                "id": scan_id, "status": "running", "kind": "capture", "scope": f"capture: {name}",
+                "capture_file": name, "capture_bytes": size, "addresses": 0,
+                "ticket": ticket, "operator": operator,
+                "started": _utc(), "finished": None, "returncode": None, "summary": None,
+            }
+            return self._launch(scan_dir, cmd, meta)
+
+    def _launch(self, scan_dir: Path, cmd: list[str], meta: dict) -> dict:
+        """Start the job's child process and watch it (caller holds the lock)."""
+        self._current = meta
+        self._log = deque(maxlen=LOG_LINES)
+        self._write_meta(scan_dir, meta)
+        env = {**os.environ, "PYTHONPATH": os.pathsep.join(
+            p for p in (self.scanner_home, os.environ.get("PYTHONPATH", "")) if p)}
+        self._proc = subprocess.Popen(
+            cmd, cwd=scan_dir, env=env, text=True, bufsize=1,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        )
+        threading.Thread(target=self._watch, args=(self._proc, scan_dir, meta, self._log),
+                         name=f"{meta.get('kind', 'scan')}-{meta['id']}", daemon=True).start()
+        return dict(meta)
 
     def cancel(self) -> dict:
         with self._lock:

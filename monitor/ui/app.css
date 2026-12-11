@@ -360,3 +360,9 @@ button.mini { padding: .2rem .6rem; font-size: .8rem; }
 .note-list { list-style: none; padding: 0; margin: .5rem 0 0; display: flex; flex-direction: column; gap: .4rem; }
 .note-list li { border: 1px solid var(--border); border-radius: 8px; padding: .5rem .7rem; overflow-wrap: anywhere; }
 .note-meta { display: flex; gap: .6rem; align-items: center; justify-content: space-between; margin-top: .3rem; }
+
+/* Traffic capture upload */
+.capture-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 0 1.2rem; }
+.capture-actions { display: flex; gap: .8rem; align-items: center; flex-wrap: wrap; margin-top: .6rem; }
+#capture-form details { margin-top: .8rem; }
+#capture-form code { overflow-wrap: anywhere; }

@@ -464,7 +464,7 @@
       : (devices.length ? "No matching devices." : "");
   }
 
-  const SEEN_TEXT = { sensor: "sensor (passive)", scan: "scan", inventory: "asset list" };
+  const SEEN_TEXT = { sensor: "sensor (passive)", scan: "scan", capture: "traffic capture", inventory: "asset list" };
 
   function deviceItem(d, open) {
     const sev = d.worst ? sevNorm(d.worst) : "OK";
@@ -605,6 +605,7 @@
     $("confirm-no").addEventListener("click", () => $("confirm-dialog").close());
     $("confirm-yes").addEventListener("click", startScan);
     $("cancel-btn").addEventListener("click", cancelScan);
+    setupCapture();
     validateForm();
     if (s.vulndb) {
       $("vulndb").hidden = false;
@@ -658,6 +659,61 @@
     } catch (err) {
       $("vulndb-error").textContent = err.message;
       $("vulndb-error").hidden = false;
+    }
+  }
+
+  // ------------------------------------------------- traffic capture upload
+  function setupCapture() {
+    ["capture-file", "capture-ticket"].forEach((id) => $(id).addEventListener("input", validateCapture));
+    $("capture-file").addEventListener("change", validateCapture);
+    $("capture-authorized").addEventListener("change", validateCapture);
+    $("capture-form").addEventListener("submit", uploadCapture);
+    validateCapture();
+  }
+
+  let uploading = false;
+
+  function validateCapture() {
+    const file = $("capture-file").files[0];
+    const ready = Boolean(file && $("capture-ticket").value.trim() && $("capture-authorized").checked);
+    $("capture-btn").disabled = !ready || scanRunning || uploading;
+    $("capture-help").textContent = uploading ? "Uploading…"
+      : scanRunning ? "A scan or analysis is running. Wait for it to finish."
+        : ready ? `Ready: ${file.name} (${(file.size / 1e6).toFixed(1)} MB). Nothing is sent to the network.`
+          : "Choose a file, enter the ticket number and tick the box.";
+  }
+
+  async function uploadCapture(e) {
+    e.preventDefault();
+    const err = $("capture-error");
+    err.hidden = true;
+    const file = $("capture-file").files[0];
+    if (!file) return;
+    const form = new FormData();
+    form.append("file", file);
+    form.append("ticket", $("capture-ticket").value.trim());
+    form.append("authorized", $("capture-authorized").checked ? "true" : "false");
+    uploading = true;
+    validateCapture();
+    try {
+      // Not api(): the browser must set the multipart Content-Type itself.
+      const resp = await fetch("/api/capture", { method: "POST", body: form, credentials: "same-origin",
+        headers: { Accept: "application/json", "X-CSRF-Token": CSRF } });
+      let data = null;
+      try { data = await resp.json(); } catch (_) { /* not JSON */ }
+      if (!resp.ok) throw new Error((data && data.error) || `Upload failed (${resp.status})`);
+      watchScanId = data.id;
+      $("capture-file").value = "";
+      $("capture-authorized").checked = false;
+      toast("Capture uploaded. Analysing…");
+      $("scan-status-card").scrollIntoView({ behavior: "smooth", block: "start" });
+      pollScan();
+    } catch (ex) {
+      err.textContent = ex.message;
+      err.hidden = false;
+    } finally {
+      uploading = false;
+      validateCapture();
     }
   }
 
@@ -779,6 +835,11 @@
 
   function stageText(log, progress) {
     const text = (log || []).join("\n");
+    if (text.includes("Found ") && text.includes("in the capture")) return "Checking what the traffic shows";
+    if (text.includes("Stage: Reading traffic capture")) {
+      return progress && progress.total
+        ? `Reading traffic capture: ${Math.round((100 * progress.done) / progress.total)}%` : "Reading traffic capture";
+    }
     if (text.includes("Discovery complete")) return "Checking for vulnerabilities";
     let stage = "";
     for (let i = (log || []).length - 1; i >= 0; i--) {
@@ -809,6 +870,7 @@
     scanRunning = st.status === "running";
     renderRunning(st);
     validateForm();
+    validateCapture();
     if (scanRunning) {
       if (!watchScanId) watchScanId = st.id; // page reloaded mid-scan
       scanTimer = setTimeout(pollScan, 1500);
@@ -816,7 +878,8 @@
     }
     if (watchScanId && st.id === watchScanId) {
       watchScanId = null;
-      toast(st.status === "done" ? "Scan finished" : `Scan ${statusText(st.status).toLowerCase()}`);
+      const what = st.kind === "capture" ? "Capture analysis" : "Scan";
+      toast(st.status === "done" ? `${what} finished` : `${what} ${statusText(st.status).toLowerCase()}`);
       await showResults(st.id);
     }
     loadHistory();
@@ -844,11 +907,18 @@
     const log = st.log || [];
     const found = log.map((l) => /Found (\d+) live device/.exec(l)).filter(Boolean).pop();
     const openSoFar = log.filter((l) => /: port \d+ open \(/.test(l)).length;
-    const rows = [["Addresses", `${st.scope} (${fmtCount(st.addresses)} total)`]];
-    if (found) rows.push(["Devices found", found[1]]);
-    if (found) rows.push(["Open ports so far", String(openSoFar)]);
-    rows.push(["Ticket", st.ticket], ["Started by", st.operator],
-      ["Mode", `${st.gentle ? "Gentle" : "Normal"}, ${st.profile === "all" ? "all ports" : st.profile || "standard"}`]);
+    const rows = [];
+    if (st.kind === "capture") {
+      rows.push(["Capture", `${st.capture_file} (${(Number(st.capture_bytes || 0) / 1e6).toFixed(1)} MB)`]);
+      if (found) rows.push(["Devices found", found[1]]);
+      rows.push(["Ticket", st.ticket], ["Started by", st.operator], ["Mode", "Passive: nothing is sent to the network"]);
+    } else {
+      rows.push(["Addresses", `${st.scope} (${fmtCount(st.addresses)} total)`]);
+      if (found) rows.push(["Devices found", found[1]]);
+      if (found) rows.push(["Open ports so far", String(openSoFar)]);
+      rows.push(["Ticket", st.ticket], ["Started by", st.operator],
+        ["Mode", `${st.gentle ? "Gentle" : "Normal"}, ${st.profile === "all" ? "all ports" : st.profile || "standard"}`]);
+    }
     for (const [k, v] of rows) {
       kv.append(el("dt", { text: k }), el("dd", { text: String(v) }));
     }
@@ -869,7 +939,8 @@
     const s = res.scan;
     const findings = res.findings || [];
     $("results-card").hidden = false;
-    $("results-title").textContent = s.status === "done" ? "Scan results" : `Scan ${statusText(s.status).toLowerCase()}`;
+    const what = s.kind === "capture" ? "Capture" : "Scan";
+    $("results-title").textContent = s.status === "done" ? `${what} results` : `${what} ${statusText(s.status).toLowerCase()}`;
     $("results-sub").textContent = `${localTime(s.started)}  ·  ${s.scope}  ·  ticket ${s.ticket}  ·  by ${s.operator}`;
     const link = $("report-link");
     link.href = `/api/scan/${encodeURIComponent(id)}/report`;
@@ -895,7 +966,11 @@
       ? `${devices.length} device${devices.length === 1 ? "" : "s"} found, ${withProblems} with problems. `
         + "Most serious first; click a device to see its software and what to fix."
       : "";
-    if (!devices.length) {
+    if (!devices.length && s.kind === "capture") {
+      box.append(el("p", { class: "muted", text: s.status === "done"
+        ? "No devices on private networks sent traffic in this capture. Check that the capture came from the control network's mirror port."
+        : "No results were recorded." }));
+    } else if (!devices.length) {
       const off = offNetworkParts(s.scope || "");
       box.append(el("p", { class: "muted", text: s.status !== "done"
         ? "No results were recorded."
@@ -912,7 +987,7 @@
 
   const FOUND_BY = {
     ping: "answered ping", tcp: "answered a connection", arp: "answered on the local network (ARP)",
-    self: "is this scanner",
+    self: "is this scanner", capture: "was active in the traffic capture",
   };
   const NAME_SOURCE = {
     inventory: "asset inventory", dns: "network DNS", netbios: "Windows network name", mdns: "Bonjour / mDNS",

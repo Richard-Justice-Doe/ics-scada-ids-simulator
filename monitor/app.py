@@ -22,7 +22,8 @@ AI advice, given to the analyst; default: next to REVIEWS_PATH), SCANS_DIR (scan
 device list when scanning is off here; ICS_SITE_CONFIG/SCAN_INVENTORY give names),
 SCAN_ALLOWED_SCOPES (default "auto": private networks + networks this machine
 is on; set CIDRs to narrow or to allow other ranges), SCAN_DEFAULT_SCOPE,
-SCAN_INVENTORY, SCAN_CVE_CACHE, SCAN_OUTPUT_DIR, SCAN_PORTS, SCAN_MAX_SECONDS.
+SCAN_INVENTORY, SCAN_CVE_CACHE, SCAN_OUTPUT_DIR, SCAN_PORTS, SCAN_MAX_SECONDS,
+CAPTURE_MAX_MB (largest traffic capture upload, default 1024).
 """
 from __future__ import annotations
 
@@ -223,6 +224,8 @@ def create_app(
     if not allow_no_auth and not (user and password_hash):
         raise ValueError("dashboard credentials required (or allow_no_auth for the lab)")
     app = Flask(__name__, template_folder=str(UI_DIR), static_folder=str(UI_DIR), static_url_path="/ui")
+    # Largest request (traffic capture upload); everything else is tiny JSON.
+    app.config["MAX_CONTENT_LENGTH"] = int(os.environ.get("CAPTURE_MAX_MB", "1024")) * 2**20
     files = paths or alert_files()
     csrf_token = secrets.token_urlsafe(32)
     if memory_dir is None and reviews_path:
@@ -391,6 +394,24 @@ def create_app(
         except ScanError as exc:
             return error(str(exc), exc.status)
         return jsonify(meta), 202
+
+    @app.post("/api/capture")
+    def api_capture_start():
+        """Upload a pcap/pcapng for passive analysis (multipart form: file, ticket, authorized)."""
+        manager = scanning()
+        from scan_runner import ScanError
+        try:
+            meta = manager.start_capture(request.files.get("file"), ticket=request.form.get("ticket", ""),
+                                         authorized=request.form.get("authorized") == "true",
+                                         operator=current_user())
+        except ScanError as exc:
+            return error(str(exc), exc.status)
+        return jsonify(meta), 202
+
+    @app.errorhandler(413)
+    def too_large(_exc):
+        return error(f"The file is larger than {app.config['MAX_CONTENT_LENGTH'] // 2**20} MB. Capture a "
+                     "shorter period, or raise CAPTURE_MAX_MB.", 413)
 
     @app.get("/api/scan/status")
     def api_scan_status():

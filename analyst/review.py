@@ -127,6 +127,9 @@ def build_messages(scan_meta: dict, devices: list[dict], ids: dict[str, dict],
                    site_knowledge: dict | None = None) -> list[dict]:
     facts = {
         "scan": {k: scan_meta.get(k) for k in ("scope", "profile", "finished")},
+        # A capture shows only what was active while it ran, but also what devices actually did.
+        "source": ("passive traffic capture (nothing was sent to the network)"
+                   if scan_meta.get("kind") == "capture" else "active read-only scan"),
         "devices": [_device_brief(d) for d in devices[:MAX_DEVICES]],
         "devices_omitted": max(0, len(devices) - MAX_DEVICES),
         "findings": [_finding_fact(fid, f) for fid, f in ids.items()],
