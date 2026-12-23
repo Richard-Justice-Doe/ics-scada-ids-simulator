@@ -23,7 +23,8 @@ device list when scanning is off here; ICS_SITE_CONFIG/SCAN_INVENTORY give names
 SCAN_ALLOWED_SCOPES (default "auto": private networks + networks this machine
 is on; set CIDRs to narrow or to allow other ranges), SCAN_DEFAULT_SCOPE,
 SCAN_INVENTORY, SCAN_CVE_CACHE, SCAN_OUTPUT_DIR, SCAN_PORTS, SCAN_MAX_SECONDS,
-CAPTURE_MAX_MB (largest traffic capture upload, default 1024).
+CAPTURE_MAX_MB (largest traffic capture upload, default 1024), OLLAMA_URL / OLLAMA_MODEL
+(the Ask AI tab; needs the analyst package next to the console).
 """
 from __future__ import annotations
 
@@ -33,11 +34,13 @@ import json
 import os
 import secrets
 import sys
+import threading
+import time
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
-from flask import Flask, Response, jsonify, render_template, request, send_file
+from flask import Flask, Response, jsonify, render_template, request, send_file, stream_with_context
 from werkzeug.security import check_password_hash, generate_password_hash
 
 try:  # sensor image: shared/ is on PYTHONPATH
@@ -220,6 +223,8 @@ def create_app(
     inventory_path: str | None = None,
     scans_dir: str | None = None,
     memory_dir: str | None = None,
+    ollama_url: str = "http://localhost:11434",
+    ollama_model: str = "",
 ) -> Flask:
     if not allow_no_auth and not (user and password_hash):
         raise ValueError("dashboard credentials required (or allow_no_auth for the lab)")
@@ -362,6 +367,124 @@ def create_app(
     @app.get("/api/feedback")
     def api_feedback_list():
         return jsonify({"enabled": memory is not None, "feedback": memory.feedback()[:200] if memory else []})
+
+    # ------------------------------------------------------------- Ask AI
+    # Engineers ask questions about their network; the local model answers from the console's data,
+    # streamed as it writes. One answer at a time: a laptop runs one model call well, not several.
+    try:
+        from analyst import assistant
+        from analyst.status import read_status
+        from analyst.summarize import OllamaClient, OllamaError, ollama_ready
+    except ImportError:  # sensor image without the analyst package: Ask AI is simply off
+        assistant = None
+    model = ollama_model if assistant is not None else ""
+    ask_lock = threading.Lock()
+    ready_cache = {"at": 0.0, "value": (False, "not checked")}
+
+    def ai_ready() -> tuple[bool, str]:
+        if not model:
+            return False, "No AI model is configured (OLLAMA_MODEL)."
+        if time.monotonic() - ready_cache["at"] > 30:
+            ready_cache["value"] = ollama_ready(ollama_url, model)
+            ready_cache["at"] = time.monotonic()
+        return ready_cache["value"]
+
+    def current_devices() -> list[dict]:
+        return network_devices(baseline_path=baseline_path, alerts=read_alerts(files),
+                               scans_dir=scans_dir or (str(scan_manager.output_dir) if scan_manager else None),
+                               inventory_path=inventory_path)
+
+    @app.get("/api/ai/status")
+    def api_ai_status():
+        ready, reason = ai_ready()
+        analyst = (read_status(os.path.dirname(os.path.abspath(reviews_path))) if reviews_path and assistant
+                   else {"state": "off", "detail": "No AI analyst is configured."})
+        rated = [f for f in memory.feedback()] if memory else []
+        return jsonify({
+            "model": model or None, "ready": ready, "reason": reason, "ask_enabled": bool(model),
+            "answering": ask_lock.locked(), "analyst": analyst,
+            "learning": {"answers": len(memory.conversations()) if memory else 0,
+                         "rated_helpful": sum(f.get("verdict") == "helpful" for f in rated),
+                         "rated_wrong": sum(f.get("verdict") == "wrong" for f in rated),
+                         "notes": len(memory.notes()) if memory else 0},
+        })
+
+    @app.post("/api/ai/review")
+    def api_ai_rereview():
+        if not reviews_path:
+            return error("AI reviews are not set up on this console.", 404)
+        request_record = site_memory().request_review(current_user())
+        return jsonify({"requested": request_record["id"]}), 202
+
+    @app.get("/api/ask/history")
+    def api_ask_history():
+        if memory is None:
+            return jsonify({"conversations": []})
+        rated = {}
+        for fb in reversed(memory.feedback()):  # oldest first: newest rating wins
+            if str(fb.get("review_id", "")).startswith("ask:"):
+                rated[fb["review_id"][4:]] = fb.get("verdict")
+        convs = [{k: c.get(k) for k in ("id", "question", "answer", "model", "author", "created", "unverified")}
+                 | {"rating": rated.get(c.get("id"))} for c in memory.conversations()[:30]]
+        return jsonify({"conversations": convs})
+
+    @app.post("/api/ask")
+    def api_ask():
+        if not model:
+            return error("Ask AI needs a local model: start Ollama and set OLLAMA_MODEL.", 404)
+        body = request.get_json(silent=True) or {}
+        question = " ".join(str(body.get("question", "")).split())
+        if not question:
+            return error("Type a question first.", 400)
+        if len(question) > 1000:
+            return error("Keep the question under 1000 characters.", 400)
+        history = [h for h in (body.get("history") or [])[-4:] if isinstance(h, dict)]
+        reviews = read_incidents(reviews_path, sort_key="generated") if reviews_path else []
+        context = assistant.build_context(question, devices=current_devices(), review=reviews[0] if reviews else None,
+                                          alerts=read_alerts(files)[:200], notes=memory.notes() if memory else [])
+        learned = (assistant.examples(memory.conversations(), memory.feedback()) if memory else {})
+        messages = assistant.build_messages(question, context, history=history, learned=learned)
+        user_name = current_user()
+        client = OllamaClient(model, ollama_url, timeout=float(os.environ.get("OLLAMA_TIMEOUT", "300")))
+
+        def event(obj) -> str:
+            return "data: " + json.dumps(obj, ensure_ascii=False) + "\n\n"
+
+        def generate():
+            if not ask_lock.acquire(blocking=False):
+                yield event({"type": "error", "message": "The AI is answering another question. Try again in a moment."})
+                return
+            try:
+                yield event({"type": "start", "model": model, "learned_from": sum(len(v) for v in learned.values()),
+                             "devices_given": len(context.get("devices", []))})
+                parts: list[str] = []
+                try:
+                    for piece in client.stream(messages):
+                        parts.append(piece)
+                        yield event({"type": "chunk", "text": piece})
+                except OllamaError as exc:
+                    yield event({"type": "error", "message": f"The AI could not answer: {exc}"})
+                    return
+                answer = "".join(parts).strip()
+                flagged = assistant.unverified(answer, context)
+                saved = (memory.add_conversation(question=question, answer=answer, model=model, author=user_name,
+                                                 context=context, unverified=flagged) if memory and answer else None)
+                yield event({"type": "done", "id": saved["id"] if saved else None, "unverified": flagged})
+            finally:
+                ask_lock.release()
+
+        return Response(stream_with_context(generate()), mimetype="text/event-stream",
+                        headers={"X-Accel-Buffering": "no"})
+
+    @app.get("/api/ai/training-data")
+    def api_training_data():
+        if memory is None or assistant is None:
+            return error("No site memory on this console.", 404)
+        records = assistant.training_records(memory.conversations(), memory.feedback())
+        body = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d")
+        return Response(body, mimetype="application/x-ndjson",
+                        headers={"Content-Disposition": f'attachment; filename="ics-ai-training-{stamp}.jsonl"'})
 
     # ------------------------------------------------------------- scanning
     class ScanningDisabled(Exception):
@@ -554,7 +677,9 @@ def main(argv: list[str]) -> int:
                      reviews_path=os.environ.get("REVIEWS_PATH"),
                      inventory_path=os.environ.get("SCAN_INVENTORY") or os.environ.get("ICS_SITE_CONFIG"),
                      scans_dir=os.environ.get("SCANS_DIR"),
-                     memory_dir=os.environ.get("ANALYST_MEMORY_DIR") or None)
+                     memory_dir=os.environ.get("ANALYST_MEMORY_DIR") or None,
+                     ollama_url=os.environ.get("OLLAMA_URL", "http://localhost:11434"),
+                     ollama_model=os.environ.get("OLLAMA_MODEL", ""))
     app.run(host=os.environ.get("DASHBOARD_BIND", "0.0.0.0"),
             port=int(os.environ.get("DASHBOARD_PORT", "8080")),
             ssl_context=ssl_context, threaded=True, debug=False)

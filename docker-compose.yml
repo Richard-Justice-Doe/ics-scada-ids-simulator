@@ -183,6 +183,8 @@ services:
       dockerfile: console/Dockerfile
     container_name: ics-console
     hostname: console
+    extra_hosts:
+      - "host.docker.internal:host-gateway"   # Ollama on the host, for Ask AI
     depends_on:
       monitor:
         condition: service_started
@@ -201,6 +203,9 @@ services:
       INCIDENTS_PATH: /var/lib/ics-analyst/incidents.jsonl
       REVIEWS_PATH: /var/lib/ics-analyst/reviews.jsonl
       ANALYST_MEMORY_DIR: /var/lib/ics-console/memory
+      # Ask AI tab: same local model as the analyst.
+      OLLAMA_URL: ${OLLAMA_URL:-http://host.docker.internal:11434}
+      OLLAMA_MODEL: ${OLLAMA_MODEL-qwen3:1.7b}
       SITE_NAME: "Lab: simulated 13.8 kV substation"
       # Lab only: no login, and the port is bound to 127.0.0.1 above.
       # Real deployments must set DASHBOARD_USER / DASHBOARD_PASSWORD_HASH.

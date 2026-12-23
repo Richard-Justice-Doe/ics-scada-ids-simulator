@@ -99,6 +99,31 @@ class SiteMemory:
             raise MemoryError_("No such note.")
         _append(self.notes_path, {"id": note_id, "deleted": True, "author": _clean(author, 64), "created": _now()})
 
+    # --------------------------------------------------------- conversations
+    # Questions asked on the Ask AI tab, with the answer and the network data the model was given.
+    # Rated answers become examples for later answers and the exportable training dataset.
+    def conversations(self) -> list[dict]:
+        return sorted(_read_jsonl(self.dir / "conversations.jsonl"), key=lambda r: r.get("created", ""),
+                      reverse=True)
+
+    def add_conversation(self, *, question: str, answer: str, model: str, author: str,
+                         context: dict | None = None, unverified: list | None = None) -> dict:
+        record = {"id": secrets.token_hex(6), "question": _clean(question, 1000), "answer": str(answer)[:8000],
+                  "model": _clean(model, 80), "author": _clean(author, 64), "created": _now(),
+                  "unverified": list(unverified or [])[:20], "context": context or {}}
+        _append(self.dir / "conversations.jsonl", record)
+        return record
+
+    # ------------------------------------------------------ review requests
+    # "Re-run the AI review" from the console; the analyst serves each request id once.
+    def request_review(self, author: str) -> dict:
+        record = {"id": secrets.token_hex(6), "author": _clean(author, 64), "created": _now()}
+        _append(self.dir / "review_requests.jsonl", record)
+        return record
+
+    def review_requests(self) -> list[dict]:
+        return _read_jsonl(self.dir / "review_requests.jsonl")
+
     # -------------------------------------------------------------- feedback
     def feedback(self) -> list[dict]:
         return sorted(_read_jsonl(self.feedback_path), key=lambda r: r.get("created", ""), reverse=True)

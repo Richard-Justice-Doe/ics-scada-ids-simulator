@@ -21,6 +21,7 @@
     </div>
     <div class="status">
       <span class="pill" id="pill-baseline" title="Sensor status">Connecting…</span>
+      <button type="button" class="pill ai-pill" id="pill-ai" title="AI assistant status" hidden>AI…</button>
       <span class="pill muted" id="pill-updated">—</span>
     </div>
   </header>
@@ -35,6 +36,7 @@
     <button class="tab" role="tab" aria-selected="false" data-tab="incidents" id="tab-incidents" hidden>
       Incidents <span class="badge" id="tab-incident-count" hidden></span>
     </button>
+    <button class="tab" role="tab" aria-selected="false" data-tab="ask" id="tab-ask" hidden>Ask AI</button>
     <button class="tab" role="tab" aria-selected="false" data-tab="scan">Scan network</button>
     <button class="tab" role="tab" aria-selected="false" data-tab="help">Help</button>
   </nav>
@@ -105,6 +107,10 @@
           </div>
         </div>
         <p class="ai-source" id="review-source"></p>
+        <div class="review-actions">
+          <button type="button" class="secondary mini" id="review-rerun" hidden>Re-run AI review with my notes</button>
+          <span class="muted small" id="review-rerun-status"></span>
+        </div>
         <div class="progress-box" id="review-progress" hidden>
           <p id="review-progress-line"></p>
           <details id="review-progress-detail" hidden>
@@ -158,6 +164,35 @@
         <div class="empty-icon" aria-hidden="true">✓</div>
         <h3>No incidents yet</h3>
         <p>When the sensor raises alerts, the analyst groups them here with a summary.</p>
+      </div>
+    </section>
+
+    <!-- ============================== ASK AI ============================== -->
+    <section class="panel" id="panel-ask" role="tabpanel" hidden>
+      <div class="grid2 ask-layout">
+        <div class="card ask-card">
+          <h2>Ask about your network</h2>
+          <p class="muted small" id="ask-model"></p>
+          <div class="ask-log" id="ask-log" aria-live="polite"></div>
+          <div class="ask-suggestions" id="ask-suggestions"></div>
+          <form class="ask-form" id="ask-form" autocomplete="off">
+            <textarea id="ask-input" rows="2" maxlength="1000" placeholder="e.g. Which devices can be reached from the internet? How do I safely fix 192.168.1.10?" aria-label="Your question"></textarea>
+            <button type="submit" class="primary" id="ask-send">Ask</button>
+          </form>
+          <p class="hint">Answers come only from this console's data (devices, scans, captures, alerts, your notes) and are
+            advice, not actions. Rate them: the AI uses your ratings and corrections in its next answers.</p>
+        </div>
+        <div class="card">
+          <h2>What the AI is doing</h2>
+          <dl class="kv" id="ai-live"></dl>
+          <h3>How it learns your site</h3>
+          <dl class="kv" id="ai-learning"></dl>
+          <p class="hint">This laptop runs the model; it is not retrained here. Instead, every answer and review is given
+            your notes, ratings and corrections. Rated answers also form a <strong>training dataset</strong> you can use to
+            fine-tune a model on a GPU machine later.</p>
+          <a class="button secondary" id="training-link" href="/api/ai/training-data" download>Download training data (JSONL)</a>
+          <p class="hint">It contains your network data: keep it private.</p>
+        </div>
       </div>
     </section>
 

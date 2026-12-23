@@ -34,6 +34,7 @@ import time
 from analyst.correlate import correlate, is_closed
 from analyst.memory import SiteMemory, compare_scans, previous_scan, site_knowledge
 from analyst.review import review_scan
+from analyst.status import write_status
 from analyst.summarize import DEFAULT_OLLAMA_URL, DEFAULT_TIMEOUT, OllamaClient, enrich
 
 try:  # the analyst image and the tests put shared/ on sys.path
@@ -76,7 +77,7 @@ def done_ids(path: str) -> set[str]:
 
 
 def process(alert_files: list[str], output: str, client: OllamaClient | None, *,
-            window: float, now: float | None, done: set[str]) -> int:
+            window: float, now: float | None, done: set[str], status_dir: str | None = None) -> int:
     """Summarize every closed, not-yet-summarized incident. `now=None` treats all as closed."""
     written = 0
     for incident in correlate(read_jsonl(alert_files), window=window):
@@ -84,6 +85,7 @@ def process(alert_files: list[str], output: str, client: OllamaClient | None, *,
             continue
         log.info("Summarizing %s (%s -> %s, %d alerts)", incident.id, incident.source_ip,
                  incident.dest_ip, len(incident.alerts))
+        write_status(status_dir, "summarizing", f"Summarizing incident {incident.source_ip} -> {incident.dest_ip}")
         started = time.monotonic()
         record = enrich(incident, client)
         analysis = record["analysis"]
@@ -108,14 +110,23 @@ def _append(path: str, record: dict) -> None:
 
 def review_next_scan(scans_dir: str, reviews_out: str, client: OllamaClient | None, *, alert_files: list[str],
                      baseline_path: str | None, inventory_path: str | None, reviewed: set[str],
-                     memory_dir: str | None = None) -> str | None:
-    """Review the newest finished scan that has no review yet. Returns its id, or None.
+                     memory_dir: str | None = None, status_dir: str | None = None) -> str | None:
+    """Review the newest finished scan that has no review yet, or re-review the newest scan when
+    someone asked for it from the console. Returns the scan id, or None.
 
     The review is given what the site already knows (notes, feedback, changes since the
     previous scan of the same devices) and stores the fixed/new/still-open comparison.
     """
     scans = finished_scans(scans_dir)
     todo = next((s for s in scans if s["meta"].get("id") and s["meta"]["id"] not in reviewed), None)
+    request = None
+    if todo is None and memory_dir and scans:
+        served = {r.get("request_id") for r in read_jsonl([reviews_out]) if r.get("request_id")}
+        request = next((q for q in SiteMemory(memory_dir).review_requests()
+                        if q.get("id") and q["id"] not in served), None)
+        if request is not None:
+            todo = scans[0]
+            log.info("Re-review requested by %s", request.get("author"))
     if todo is None:
         return None
     scan_id = todo["meta"]["id"]
@@ -128,8 +139,12 @@ def review_next_scan(scans_dir: str, reviews_out: str, client: OllamaClient | No
     if progress:
         log.info("Scan %s vs %s: %d fixed, %d new, %d still open", scan_id, progress["compared_with"],
                  progress["fixed_count"], progress["new_count"], progress["still_open"])
+    write_status(status_dir, "reviewing", f"Reviewing {todo['meta'].get('scope')}: {len(devices)} devices, "
+                 f"{len(todo['findings'])} findings")
     started = time.monotonic()
     record = review_scan(todo, devices, client, site_knowledge=known, progress=progress)
+    if request is not None:
+        record.update({"request_id": request["id"], "requested_by": request.get("author")})
     if record.get("ai_error"):
         log.warning("Scan %s: AI review unavailable (%s); used rule-based review", scan_id, record["ai_error"])
     else:
@@ -175,6 +190,9 @@ def main(argv: list[str] | None = None) -> int:
     review_kw = {"alert_files": alert_files, "baseline_path": args.baseline or None,
                  "inventory_path": args.inventory or None, "reviewed": reviewed,
                  "memory_dir": args.memory_dir or os.path.dirname(os.path.abspath(args.reviews_out))}
+    status_dir = os.path.dirname(os.path.abspath(args.reviews_out))
+    review_kw["status_dir"] = status_dir
+    model_info = {"model": args.model or None}
     if args.scans_dir:
         log.info("Network reviews: scans in %s -> %s", args.scans_dir, args.reviews_out)
     if args.once:
@@ -185,11 +203,14 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     while True:
         try:
-            process(alert_files, args.out, client, window=args.window, now=time.time(), done=done)
+            process(alert_files, args.out, client, window=args.window, now=time.time(), done=done,
+                    status_dir=status_dir)
             if args.scans_dir:
                 review_next_scan(args.scans_dir, args.reviews_out, client, **review_kw)
-        except Exception:  # noqa: BLE001 - keep the service alive; the next pass retries
+            write_status(status_dir, "idle", "Watching for new alerts and finished scans.", **model_info)
+        except Exception as exc:  # noqa: BLE001 - keep the service alive; the next pass retries
             log.exception("Analyst pass failed")
+            write_status(status_dir, "error", f"Last pass failed: {exc}", **model_info)
         time.sleep(args.interval)
 
 

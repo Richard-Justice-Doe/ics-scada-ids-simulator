@@ -195,6 +195,26 @@ def _http_post(url: str, body: bytes, timeout: float) -> bytes:
         return resp.read()
 
 
+def _http_stream(url: str, body: bytes, timeout: float):
+    """POST and yield the response line by line (Ollama streams one JSON object per line)."""
+    req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 - operator-configured URL
+        for line in resp:
+            yield line
+
+
+def ollama_ready(url: str, model: str, timeout: float = 2.0) -> tuple[bool, str]:
+    """(reachable and model installed, reason) from Ollama's /api/tags."""
+    try:
+        with urllib.request.urlopen(f"{url.rstrip('/')}/api/tags", timeout=timeout) as resp:  # noqa: S310
+            names = {m.get("name") for m in json.loads(resp.read()).get("models", [])}
+    except Exception:  # noqa: BLE001 - any failure means "not ready"
+        return False, f"Ollama not reachable at {url}"
+    if model in names or f"{model}:latest" in names:
+        return True, "ready"
+    return False, f"model {model} is not installed (ollama pull {model})"
+
+
 class OllamaError(Exception):
     pass
 
@@ -203,13 +223,14 @@ class OllamaClient:
     """Minimal client for Ollama's /api/chat (non-streaming, JSON-schema constrained)."""
 
     def __init__(self, model: str, url: str = DEFAULT_OLLAMA_URL, timeout: float = DEFAULT_TIMEOUT,
-                 post: Post = _http_post):
+                 post: Post = _http_post, stream_post=None):
         if not model:
             raise ValueError("an Ollama model name is required")
         self.model = model
         self.url = url.rstrip("/")
         self.timeout = timeout
         self._post = post
+        self._stream_post = stream_post or _http_stream
 
     def chat(self, messages: list[dict], schema: dict) -> str:
         payload = {"model": self.model, "messages": messages, "format": schema, "stream": False,
@@ -229,6 +250,53 @@ class OllamaClient:
         if not isinstance(content, str):
             raise OllamaError("unexpected reply from Ollama")
         return content
+
+    def stream(self, messages: list[dict], *, temperature: float = 0.3, num_ctx: int = 8192):
+        """Yield the reply text piece by piece as the model writes it (free text, no schema)."""
+        payload = {"model": self.model, "messages": messages, "stream": True, "think": False,
+                   "options": {"temperature": temperature, "num_ctx": num_ctx}}
+        lines = self._lines(payload)
+        try:
+            first = next(lines, None)
+        except OllamaError as exc:
+            if "think" not in str(exc).lower():
+                raise
+            payload.pop("think")
+            lines = self._lines(payload)
+            first = next(lines, None)
+        pending = [first] if first is not None else []
+        while True:
+            line = pending.pop() if pending else next(lines, None)
+            if line is None:
+                return
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if obj.get("error"):
+                raise OllamaError(_clip(str(obj["error"]), 300))
+            piece = (obj.get("message") or {}).get("content")
+            if isinstance(piece, str) and piece:
+                yield piece
+            if obj.get("done"):
+                return
+
+    def _lines(self, payload: dict):
+        try:
+            yield from self._stream_post(f"{self.url}/api/chat", json.dumps(payload).encode(), self.timeout)
+        except urllib.error.HTTPError as exc:
+            detail = ""
+            try:
+                detail = json.loads(exc.read()).get("error", "")
+            except Exception:  # noqa: BLE001 - best effort only
+                pass
+            raise OllamaError(_clip(f"HTTP {exc.code}: {detail or exc.reason}", 300)) from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            reason = getattr(exc, "reason", exc)
+            raise OllamaError(_clip(f"cannot reach Ollama at {self.url}: {reason}", 300)) from exc
 
     def _send(self, payload: dict) -> bytes:
         try:

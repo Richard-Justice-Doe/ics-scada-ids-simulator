@@ -7,7 +7,7 @@
   const CSRF = document.querySelector('meta[name="csrf-token"]').content;
   const SEV_RANK = { CRITICAL: 0, HIGH: 1, MEDIUM: 2, LOW: 3, INFO: 4 };
   const PAGE = 50;
-  const TABS = ["alerts", "devices", "incidents", "scan", "help"];
+  const TABS = ["alerts", "devices", "incidents", "ask", "scan", "help"];
 
   let meta = null;
   let alerts = [];
@@ -101,6 +101,7 @@
     });
     for (const panel of TABS) $(`panel-${panel}`).hidden = panel !== name;
     if (name === "devices") { loadDevices(); loadNotes(); }
+    if (name === "ask") { loadAskHistory(); loadAiStatus(); setTimeout(() => $("ask-input").focus(), 50); }
     if (name === "scan" && meta && meta.scan.enabled) {
       pollScan();
       // Show the latest finished scan straight away instead of an empty page.
@@ -352,9 +353,9 @@
     return box;
   }
 
-  function feedbackBlock(reviewId, title) {
+  function feedbackBlock(reviewId, title, placeholder = "What is wrong? (optional, helps the AI)") {
     const wrap = el("div", { class: "feedback" });
-    const note = el("input", { type: "text", maxlength: "500", placeholder: "What is wrong? (optional, helps the AI)",
+    const note = el("input", { type: "text", maxlength: "500", placeholder,
       "aria-label": "Feedback note", hidden: true });
     const status = el("span", { class: "muted small" });
     const send = async (verdict) => {
@@ -1143,6 +1144,189 @@
     return rows;
   }
 
+  // ------------------------------------------------------------ AI: live status
+  let aiStatus = null;
+  let lastAnalystState = null;
+  const ANALYST_TEXT = {
+    idle: "Watching", reviewing: "Reviewing a scan", summarizing: "Summarizing an incident",
+    error: "Error", stopped: "Stopped", unknown: "Starting", off: "Off",
+  };
+
+  async function loadAiStatus() {
+    let st;
+    try { st = await api("/api/ai/status"); } catch (_) { return; }
+    aiStatus = st;
+    const pill = $("pill-ai");
+    const analyst = st.analyst || {};
+    pill.hidden = !st.model && analyst.state === "off";
+    $("tab-ask").hidden = !st.ask_enabled;
+    let text = "AI ready", cls = "ok";
+    if (!st.ready) { text = "AI offline"; cls = "bad"; }
+    else if (st.answering) { text = "AI answering…"; cls = "warn busy"; }
+    else if (analyst.state === "reviewing" || analyst.state === "summarizing") { text = `AI ${ANALYST_TEXT[analyst.state].toLowerCase()}…`; cls = "warn busy"; }
+    else if (analyst.state === "error") { text = "AI error"; cls = "bad"; }
+    pill.textContent = text;
+    pill.className = `pill ai-pill ${cls}`;
+    pill.title = [st.model ? `Model ${st.model}` : "", st.ready ? "" : st.reason, analyst.detail || ""].filter(Boolean).join(" · ");
+
+    const live = [["Model", st.model || "none"], ["Model status", st.ready ? "Ready" : st.reason],
+      ["Analyst", `${ANALYST_TEXT[analyst.state] || analyst.state || "?"}${analyst.detail ? `: ${analyst.detail}` : ""}`],
+      ["Last update", analyst.updated ? timeAgo(analyst.updated) : "—"]];
+    if (st.answering) live.splice(2, 0, ["Now", "Answering a question"]);
+    $("ai-live").replaceChildren(...live.flatMap(([k, v]) => [el("dt", { text: k }), el("dd", { text: String(v) })]));
+    const l = st.learning || {};
+    $("ai-learning").replaceChildren(...[
+      ["Questions answered", l.answers], ["Rated helpful", l.rated_helpful],
+      ["Marked wrong (corrected)", l.rated_wrong], ["Site notes", l.notes],
+    ].flatMap(([k, v]) => [el("dt", { text: k }), el("dd", { text: fmtCount(v) })]));
+    $("ask-model").textContent = st.model
+      ? `Local model ${st.model} on this computer${st.ready ? "" : ` (${st.reason})`}. Nothing leaves the machine.` : "";
+
+    const rerun = $("review-rerun");
+    const busyReview = analyst.state === "reviewing";
+    rerun.hidden = !st.model && analyst.state === "off";
+    rerun.disabled = busyReview;
+    $("review-rerun-status").textContent = busyReview ? `Working: ${analyst.detail || "reviewing"}…` : "";
+    // A review just finished: show it straight away.
+    if (lastAnalystState === "reviewing" && !busyReview && !$("panel-devices").hidden) {
+      shownReview = null;
+      loadDevices();
+    }
+    lastAnalystState = analyst.state;
+  }
+
+  async function rerunReview() {
+    try {
+      await api("/api/ai/review", { method: "POST", body: "{}" });
+      $("review-rerun-status").textContent = "Requested: the AI will review again within a few seconds…";
+      $("review-rerun").disabled = true;
+    } catch (e) { toast(e.message); }
+  }
+
+  // ------------------------------------------------------------ AI: ask
+  const SUGGESTIONS = [
+    "What should I fix first, and how do I do it safely?",
+    "Which devices can reach the internet or be reached from it?",
+    "Which devices are unknown, and how do I identify them?",
+    "Who can send commands to the controllers?",
+    "What changed since the last scan?",
+  ];
+  const chat = [];   // {question, answer} for follow-up questions
+  let askLoaded = false;
+  let asking = false;
+
+  function setupAsk() {
+    $("ask-suggestions").replaceChildren(...SUGGESTIONS.map((q) => {
+      const chip = el("button", { type: "button", class: "chip", text: q });
+      chip.addEventListener("click", () => { $("ask-input").value = q; askQuestion(); });
+      return chip;
+    }));
+    $("ask-form").addEventListener("submit", (e) => { e.preventDefault(); askQuestion(); });
+    $("ask-input").addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); askQuestion(); }
+    });
+    $("pill-ai").addEventListener("click", () => showTab("ask"));
+    $("review-rerun").addEventListener("click", rerunReview);
+    loadAiStatus();
+    setInterval(loadAiStatus, 3000);
+  }
+
+  function bubble(who, text) {
+    const node = el("div", { class: `msg ${who}` }, el("div", { class: "msg-text", text }));
+    $("ask-log").append(node);
+    $("ask-log").scrollTop = $("ask-log").scrollHeight;
+    return node;
+  }
+
+  function finishAnswer(node, conv) {
+    if ((conv.unverified || []).length) {
+      node.append(el("p", { class: "unverified",
+        text: `Check before acting: ${conv.unverified.join(", ")} ${conv.unverified.length === 1 ? "is" : "are"} not in your scan or capture data.` }));
+    }
+    if (conv.rating) {
+      node.append(el("p", { class: "muted small", text: conv.rating === "helpful" ? "You rated this helpful." : "You marked this wrong." }));
+    } else if (conv.id) {
+      node.append(feedbackBlock(`ask:${conv.id}`, conv.question, "What should the answer have been? (the AI learns from this)"));
+    }
+  }
+
+  async function loadAskHistory() {
+    if (askLoaded) return;
+    let data;
+    try { data = await api("/api/ask/history"); } catch (_) { return; }
+    askLoaded = true;
+    const convs = (data.conversations || []).slice(0, 10).reverse();
+    if (!convs.length && !$("ask-log").children.length) {
+      bubble("ai", "Hello. Ask me anything about the devices, scans, captures and alerts on this console. I answer only from that data.");
+    }
+    for (const c of convs) {
+      bubble("me", c.question);
+      finishAnswer(bubble("ai", c.answer), c);
+    }
+  }
+
+  async function askQuestion() {
+    const input = $("ask-input");
+    const question = input.value.trim();
+    if (!question || asking) return;
+    asking = true;
+    $("ask-send").disabled = true;
+    input.value = "";
+    bubble("me", question);
+    const node = bubble("ai", "");
+    const textNode = node.firstElementChild;
+    node.classList.add("thinking");
+    textNode.textContent = "Reading your network data…";
+    let answer = "", started = false;
+    try {
+      const resp = await fetch("/api/ask", { method: "POST", credentials: "same-origin",
+        headers: { "Content-Type": "application/json", Accept: "text/event-stream", "X-CSRF-Token": CSRF },
+        body: JSON.stringify({ question, history: chat.slice(-4) }) });
+      if (!resp.ok || !resp.body) {
+        let data = null;
+        try { data = await resp.json(); } catch (_) { /* not JSON */ }
+        throw new Error((data && data.error) || `Request failed (${resp.status})`);
+      }
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let cut;
+        while ((cut = buffer.indexOf("\n\n")) >= 0) {
+          const line = buffer.slice(0, cut).trim();
+          buffer = buffer.slice(cut + 2);
+          if (!line.startsWith("data:")) continue;
+          const ev = JSON.parse(line.slice(5));
+          if (ev.type === "start") {
+            textNode.textContent = ev.learned_from
+              ? `Thinking (using ${ev.learned_from} answer(s) you rated before)…` : "Thinking…";
+          } else if (ev.type === "chunk") {
+            if (!started) { started = true; textNode.textContent = ""; node.classList.remove("thinking"); }
+            answer += ev.text;
+            textNode.textContent = answer;
+            $("ask-log").scrollTop = $("ask-log").scrollHeight;
+          } else if (ev.type === "error") {
+            throw new Error(ev.message);
+          } else if (ev.type === "done") {
+            chat.push({ question, answer });
+            finishAnswer(node, { id: ev.id, question, unverified: ev.unverified });
+          }
+        }
+      }
+    } catch (e) {
+      node.classList.remove("thinking");
+      node.classList.add("error");
+      textNode.textContent = answer ? `${answer}\n\n(${e.message})` : e.message;
+    } finally {
+      asking = false;
+      $("ask-send").disabled = false;
+      loadAiStatus();
+    }
+  }
+
   // --------------------------------------------------------------- init
   async function init() {
     document.querySelectorAll(".tab").forEach((b) => b.addEventListener("click", () => showTab(b.dataset.tab)));
@@ -1166,6 +1350,7 @@
       return;
     }
     setupScan();
+    setupAsk();
     await Promise.all([loadAlerts(), loadIncidents()]);
     scheduleAlerts();
 

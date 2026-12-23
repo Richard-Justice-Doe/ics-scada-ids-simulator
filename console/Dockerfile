@@ -11,6 +11,8 @@ COPY scanner/ /app/scanner/
 COPY monitor/app.py monitor/scan_runner.py /app/
 # The sensor's Modbus detection engine, for passive analysis of uploaded traffic captures.
 COPY monitor/engine.py monitor/baseline.py /app/
+# Ask AI tab and live AI status (talks to the Ollama server in OLLAMA_URL).
+COPY analyst/ /app/analyst/
 COPY monitor/ui/ /app/ui/
 
 # Web-facing: run unprivileged. Scans use plain TCP connects (no raw sockets).
