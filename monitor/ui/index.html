@@ -144,6 +144,8 @@
 
       <div class="toolbar">
         <input type="search" id="device-search" placeholder="Search by IP, name, vendor, CVE…" aria-label="Search devices">
+        <a class="button secondary small" href="/api/export/devices.csv" download>Export devices (CSV)</a>
+        <a class="button secondary small" href="/api/export/findings.csv" download>Export findings (CSV)</a>
       </div>
       <p class="hint" id="device-caption"></p>
       <div id="device-list" class="alert-list"></div>
@@ -205,6 +207,13 @@
             <span class="field-help" id="report-status"></span>
           </div>
           <p class="form-error" id="report-error" role="alert" hidden></p>
+          <div class="report-form" id="weekly-wrap" hidden>
+            <label class="check"><input type="checkbox" id="weekly-on"> <span>Write a 7-day report automatically every</span></label>
+            <select id="weekly-day"><option value="0">Monday</option><option value="1">Tuesday</option><option value="2">Wednesday</option>
+              <option value="3">Thursday</option><option value="4">Friday</option><option value="5">Saturday</option><option value="6">Sunday</option></select>
+            <span>at</span> <input type="time" id="weekly-at" value="07:00">
+            <span class="field-help" id="weekly-state"></span>
+          </div>
           <div id="report-list"></div>
         </div>
       </div>
@@ -218,6 +227,11 @@
         <div class="grid2">
           <form id="scan-form" class="card" autocomplete="off" novalidate>
             <h2>Start a scan</h2>
+            <div class="presets">
+              <span class="field-help">Presets:</span>
+              <span id="preset-buttons"></span>
+              <button type="button" class="linkish" id="preset-save">Save current settings as a preset</button>
+            </div>
             <p class="muted">The scanner checks devices for weaknesses. It only <strong>reads</strong>, never changes anything, and nothing runs until you press <strong>Scan now</strong> and confirm.</p>
 
             <label class="field">
@@ -358,6 +372,8 @@
           <p class="muted">Scheduled scans run by themselves and tell you what changed since the last run: new or missing
             devices, newly opened ports, new and fixed problems. Set one up with <strong>Repeat this scan on a schedule</strong>.</p>
           <div id="schedule-list"></div>
+          <p class="field-help"><button type="button" class="secondary small" id="notify-btn">Turn on desktop notifications</button>
+            <span id="notify-state"></span></p>
           <h3>Recent changes</h3>
           <div id="change-list"><p class="muted">No scheduled runs yet.</p></div>
           <h3>Fix tracking</h3>

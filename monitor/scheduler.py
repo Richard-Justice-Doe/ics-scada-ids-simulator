@@ -173,6 +173,53 @@ class Scheduler:
         self._lock = threading.RLock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self.settings_path = self.dir / "watch_settings.json"
+        self.report_hook = None  # set by the console: fn(days) -> {"id", "summary"} (writes a security report)
+
+    # ------------------------------------------------------- weekly report
+    def settings(self) -> dict:
+        defaults = {"weekly_report": False, "report_weekday": 0, "report_at": "07:00", "last_weekly_report": None}
+        try:
+            data = json.loads(self.settings_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            data = {}
+        return {**defaults, **{k: v for k, v in data.items() if k in defaults}}
+
+    def set_weekly_report(self, enabled: bool, weekday: int = 0, at: str = "07:00") -> dict:
+        if not TIME_RE.match(str(at)) or not (isinstance(weekday, int) and 0 <= weekday <= 6):
+            raise ScheduleError("Choose a day and a time (HH:MM) for the weekly report.")
+        with self._lock:
+            settings = {**self.settings(), "weekly_report": bool(enabled), "report_weekday": weekday, "report_at": at}
+            tmp = self.settings_path.with_name(self.settings_path.name + ".tmp")
+            tmp.write_text(json.dumps(settings, indent=2), encoding="utf-8")
+            os.replace(tmp, self.settings_path)
+        return settings
+
+    def _weekly_report_due(self, now: datetime) -> bool:
+        st = self.settings()
+        if not st["weekly_report"] or self.report_hook is None:
+            return False
+        slot = next_run({"every": "weekly", "at": st["report_at"], "weekday": st["report_weekday"]},
+                        now - timedelta(days=7))  # this week's slot (the latest one at or before now)
+        while slot + timedelta(days=7) <= now:
+            slot += timedelta(days=7)
+        if slot > now or now - slot > timedelta(hours=12):
+            return False
+        return (st.get("last_weekly_report") or "") < slot.isoformat(timespec="minutes")
+
+    def _weekly_report(self, now: datetime) -> None:
+        stamp = now.isoformat(timespec="minutes")
+        with self._lock:  # mark first: a failing report must not be retried every tick
+            settings = {**self.settings(), "last_weekly_report": stamp}
+            self.settings_path.write_text(json.dumps(settings, indent=2), encoding="utf-8")
+        try:
+            rep = self.report_hook(7) or {}
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Weekly report failed: %s", exc)
+            return
+        if self.webhook_url and rep.get("summary"):
+            threading.Thread(target=self._post, args=("Weekly security report: " + rep["summary"],),
+                             daemon=True).start()
 
     # ------------------------------------------------------------ storage
     def _load(self) -> list[dict]:
@@ -353,6 +400,8 @@ class Scheduler:
     def tick(self) -> None:
         """Start due runs, skip missed ones, compare finished runs. Called every TICK_SECONDS."""
         now = self.clock()
+        if self._weekly_report_due(now):
+            threading.Thread(target=self._weekly_report, args=(now,), name="weekly-report", daemon=True).start()
         for s in self._load():
             self._check_finished(s)
             if not s.get("enabled"):

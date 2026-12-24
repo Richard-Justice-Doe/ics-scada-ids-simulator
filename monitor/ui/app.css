@@ -435,3 +435,9 @@ button.linkish { background: none; border: 0; color: inherit; text-decoration: u
 .report-summary { margin: 6px 0; }
 a.button.small { padding: 3px 10px; font-size: 13px; }
 .rescan-row { margin: 8px 0; }
+
+/* ---- presets / export ---- */
+.presets { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 4px 0 10px; }
+.presets .chip { margin: 2px; }
+.presets .chip.mine { border-style: dashed; }
+.toolbar a.button.small { margin-left: 6px; }

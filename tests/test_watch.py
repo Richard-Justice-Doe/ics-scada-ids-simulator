@@ -276,3 +276,49 @@ def test_ask_ai_sees_changes_and_fix_tracking():
     assert ctx["fix_tracking"]["still_present_after_fix"] == [f"{PC}:445 SMB open"]
     assert ctx["fix_tracking"]["accepted_risks"] == [f"{PLC} Old OS (reason: test bench)"]
     assert build_context(devices=[]) == build_context(devices=[], changes=[], fixes=[])  # stable when empty
+
+
+# --------------------------------------------------------------- export / weekly report
+def test_csv_cells_cannot_run_as_formulas():
+    from app import csv_cell
+    assert csv_cell('=HYPERLINK("http://x","click")') == '\'=HYPERLINK("http://x","click")'
+    assert csv_cell("+cmd") == "'+cmd" and csv_cell("@SUM(A1)") == "'@SUM(A1)" and csv_cell("-2+3") == "'-2+3"
+    assert csv_cell("-5") == "-5" and csv_cell(502) == "502" and csv_cell(None) == "" and csv_cell("PLC-1") == "PLC-1"
+
+
+def test_export_endpoints(tmp_path):
+    root = tmp_path / "scans" / "20261224T020000Z-abcdef"
+    root.mkdir(parents=True)
+    (root / "meta.json").write_text(json.dumps({"id": root.name, "status": "done", "kind": "scan",
+                                                "finished": "2026-12-24T02:10:00Z"}))
+    (root / "devices.json").write_text(json.dumps([{"ip": PLC, "display_name": "=cmd|' /C calc'!A0",
+                                                    "type": "PLC", "open_ports": [502]}]))
+    (root / "findings.jsonl").write_text(json.dumps(finding(PLC, 502, "Modbus open")) + "\n")
+    c = create_app(["/nonexistent"], allow_no_auth=True, scans_dir=str(tmp_path / "scans"),
+                   memory_dir=str(tmp_path / "mem")).test_client()
+    dev = c.get("/api/export/devices.csv")
+    text = dev.data.decode("utf-8-sig")
+    assert dev.headers["Content-Disposition"].startswith('attachment; filename="devices-')
+    assert "'=cmd|" in text and ",502," in text
+    rows = c.get("/api/export/findings.csv").data.decode("utf-8-sig").splitlines()
+    assert rows[0].startswith("IP address,Device name,Port,Severity") and "Modbus open" in rows[1]
+
+
+def test_weekly_report_runs_once_per_slot(tmp_path):
+    sched, _, clock = make(tmp_path, datetime(2026, 12, 28, 6, 0, tzinfo=TZ))  # a Monday
+    calls = []
+    sched.report_hook = lambda days: calls.append(days) or {"id": "r1", "summary": "ok"}
+    sched.set_weekly_report(True, 0, "07:00")
+    assert not sched._weekly_report_due(clock())            # before 07:00
+    clock.t = datetime(2026, 12, 28, 7, 1, tzinfo=TZ)
+    assert sched._weekly_report_due(clock())
+    sched._weekly_report(clock())
+    assert calls == [7] and not sched._weekly_report_due(clock())   # done for this week
+    clock.t = datetime(2026, 12, 29, 7, 1, tzinfo=TZ)
+    assert not sched._weekly_report_due(clock())            # Tuesday: nothing due
+    clock.t = datetime(2027, 1, 4, 7, 30, tzinfo=TZ)
+    assert sched._weekly_report_due(clock())                 # next Monday
+    clock.t = datetime(2027, 1, 4, 23, 0, tzinfo=TZ)
+    assert not sched._weekly_report_due(clock())             # missed by >12 h: wait for next week
+    with pytest.raises(ScheduleError):
+        sched.set_weekly_report(True, 9, "07:00")

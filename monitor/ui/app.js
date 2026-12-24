@@ -904,6 +904,8 @@
       watchScanId = null;
       const what = st.kind === "capture" ? "Capture analysis" : "Scan";
       toast(st.status === "done" ? `${what} finished` : `${what} ${statusText(st.status).toLowerCase()}`);
+      notify(`${what} ${st.status === "done" ? "finished" : statusText(st.status).toLowerCase()}`,
+        `${st.scope}${st.summary ? `: ${st.summary.findings} findings` : ""}`);
       await showResults(st.id);
     }
     loadHistory();
@@ -1283,6 +1285,100 @@
     return card;
   }
 
+  // ------------------------------------------------------------ presets
+  // Built-in presets fill in what to look for / how thorough / options; your own are kept in this browser.
+  const BUILTIN_PRESETS = [
+    { name: "PLC audit", target: "controllers", profile: "standard", gentle: true, probe: true },
+    { name: "Wi-Fi access point check", target: "access_points", profile: "standard", gentle: true, probe: false },
+    { name: "Server sweep", target: "servers", profile: "thorough", gentle: true, probe: false },
+    { name: "Network gear", target: "network", profile: "standard", gentle: true, probe: false },
+    { name: "Full inventory", target: "all", profile: "standard", gentle: true, probe: true },
+    { name: "Deep audit (all ports)", target: "all", profile: "all", gentle: true, probe: true },
+  ];
+  const PRESET_KEY = "ics-scan-presets";
+
+  function ownPresets() {
+    try { return JSON.parse(localStorage.getItem(PRESET_KEY) || "[]").filter((p) => p && p.name); } catch (_) { return []; }
+  }
+
+  function applyPreset(p) {
+    if (p.scope) $("scope").value = p.scope;
+    if (p.target && [...$("target").options].some((o) => o.value === p.target)) $("target").value = p.target;
+    $("target").dispatchEvent(new Event("change"));
+    const radio = document.querySelector(`input[name="profile"][value="${p.profile}"]`);
+    if (radio) radio.checked = true;
+    $("gentle").checked = p.gentle !== false;
+    $("probe").checked = p.probe !== false;
+    validateForm();
+    toast(`Preset "${p.name}" applied. Check the addresses and ticket, then scan.`);
+  }
+
+  function renderPresets() {
+    const own = ownPresets();
+    const buttons = [...BUILTIN_PRESETS.map((p) => [p, false]), ...own.map((p) => [p, true])].map(([p, mine]) => {
+      const b = el("button", { type: "button", class: `chip${mine ? " mine" : ""}`, text: p.name,
+        title: mine ? "Your preset (right-click to delete)" : "Built-in preset" });
+      b.addEventListener("click", () => applyPreset(p));
+      if (mine) {
+        b.addEventListener("contextmenu", (e) => {
+          e.preventDefault();
+          if (!window.confirm(`Delete your preset "${p.name}"?`)) return;
+          localStorage.setItem(PRESET_KEY, JSON.stringify(ownPresets().filter((x) => x.name !== p.name)));
+          renderPresets();
+        });
+      }
+      return b;
+    });
+    $("preset-buttons").replaceChildren(...buttons);
+  }
+
+  function savePreset() {
+    const name = (window.prompt("Name for this preset (e.g. Line 3 controllers):") || "").trim().slice(0, 40);
+    if (!name) return;
+    const p = { name, scope: $("scope").value.trim(), target: targetValue(), profile: profileValue(),
+      gentle: $("gentle").checked, probe: $("probe").checked };
+    const list = ownPresets().filter((x) => x.name !== name).concat([p]).slice(-12);
+    try { localStorage.setItem(PRESET_KEY, JSON.stringify(list)); } catch (_) { toast("Could not save in this browser."); return; }
+    renderPresets();
+    toast(`Preset "${name}" saved in this browser.`);
+  }
+
+  // ------------------------------------------------------ desktop notifications
+  const canNotify = () => "Notification" in window;
+  function notify(title, body) {
+    if (canNotify() && Notification.permission === "granted" && document.hidden !== false) {
+      try { new Notification(title, { body, tag: title }); } catch (_) { /* some browsers need a service worker */ }
+    }
+  }
+
+  function renderNotifyState() {
+    const btn = $("notify-btn");
+    if (!canNotify()) { btn.hidden = true; $("notify-state").textContent = "This browser cannot show notifications."; return; }
+    const p = Notification.permission;
+    btn.hidden = p === "granted";
+    $("notify-state").textContent = p === "granted" ? "Desktop notifications are on: scans finishing and scheduled changes."
+      : p === "denied" ? "Notifications are blocked for this page in the browser settings." : "";
+  }
+
+  async function enableNotify() {
+    if (!canNotify()) return;
+    try { await Notification.requestPermission(); } catch (_) { /* old callback-style API */ }
+    renderNotifyState();
+  }
+
+  let lastChangeSeen = null;
+  function notifyChanges(changes) {
+    const newest = changes[0];
+    if (!newest) return;
+    if (lastChangeSeen === null) { lastChangeSeen = newest.id; return; } // first load: nothing is new
+    const fresh = [];
+    for (const c of changes) { if (c.id === lastChangeSeen) break; fresh.push(c); }
+    lastChangeSeen = newest.id;
+    for (const c of fresh.reverse()) {
+      if (c.change_count || c.skipped) notify(`${c.schedule_name}: changes found`, changeSummary(c));
+    }
+  }
+
   // ------------------------------------------------------------ reports
   let reportTimer = null;
   async function loadReports() {
@@ -1303,6 +1399,7 @@
     if (job.state === "failed") $("report-error").textContent = job.error;
     clearTimeout(reportTimer);
     if (running) reportTimer = setTimeout(loadReports, 3000);
+    loadWeekly();
     $("report-list").replaceChildren(...(data.reports || []).map((rep) => {
       const id = encodeURIComponent(rep.id);
       const by = rep.by === "rules" ? "rule-based summary" : `AI summary (${rep.by})`;
@@ -1317,6 +1414,28 @@
           el("a", { class: "button secondary small", href: `/api/reports/${id}.md`, download: "", text: "Download Markdown" })));
     }));
     if (!(data.reports || []).length) $("report-list").replaceChildren(el("p", { class: "muted", text: "No reports yet." }));
+  }
+
+  async function loadWeekly() {
+    let st;
+    try { st = await api("/api/reports/settings"); } catch (_) { return; }
+    $("weekly-wrap").hidden = !st.enabled;
+    if (!st.enabled) return;
+    $("weekly-on").checked = Boolean(st.weekly_report);
+    $("weekly-day").value = String(st.report_weekday);
+    $("weekly-at").value = st.report_at;
+    $("weekly-state").textContent = st.last_weekly_report ? `Last automatic report: ${localTime(st.last_weekly_report)}` : "";
+  }
+
+  async function saveWeekly() {
+    try {
+      await api("/api/reports/settings", { method: "POST", body: JSON.stringify({
+        enabled: $("weekly-on").checked, weekday: Number($("weekly-day").value), at: $("weekly-at").value }) });
+      toast($("weekly-on").checked ? "Weekly report turned on" : "Weekly report turned off");
+      loadWeekly();
+    } catch (ex) {
+      toast(ex.message);
+    }
   }
 
   async function writeReport() {
@@ -1401,6 +1520,7 @@
     if (!(data.schedules || []).length) list.replaceChildren(el("p", { class: "muted", text: "No schedules yet." }));
 
     const changes = data.changes || [];
+    notifyChanges(changes);
     $("change-list").replaceChildren(...(changes.length ? changes.slice(0, 15).map((c) => {
       const det = el("details", { class: `change${c.change_count ? " has-changes" : ""}` },
         el("summary", {},
@@ -1752,6 +1872,11 @@
     setupTargets();
     setupSchedules();
     $("report-btn").addEventListener("click", writeReport);
+    for (const id of ["weekly-on", "weekly-day", "weekly-at"]) $(id).addEventListener("change", saveWeekly);
+    $("preset-save").addEventListener("click", savePreset);
+    $("notify-btn").addEventListener("click", enableNotify);
+    renderPresets();
+    renderNotifyState();
     setupAsk();
     await Promise.all([loadAlerts(), loadIncidents()]);
     scheduleAlerts();

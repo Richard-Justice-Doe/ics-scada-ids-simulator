@@ -214,6 +214,20 @@ def baseline_status(path: str | None) -> dict | None:
             "conversations": len(data.get("talkers", [])), "saved": data.get("saved")}
 
 
+def csv_cell(value) -> str:
+    """One CSV cell, safe to open in a spreadsheet: text a spreadsheet would treat as a formula
+    (starting with = + - @, tab or carriage return) is prefixed with a quote."""
+    if value is None:
+        return ""
+    text = str(value)
+    if text and text[0] in ("=", "+", "-", "@", "\t", "\r") and not _NUMBER.match(text):
+        return "'" + text
+    return text
+
+
+_NUMBER = re.compile(r"^-?\d+(\.\d+)?$")
+
+
 def create_app(
     paths: list[str] | None = None,
     *,
@@ -636,8 +650,90 @@ def create_app(
                  "ai_withheld": summary.get("ai_withheld"), "ai_error": summary.get("ai_error"),
                  "author": report_job.get("author"), "summary": summary.get("summary")}), encoding="utf-8")
             report_job.update(state="done", id=report_id)
+            return {"id": report_id, "summary": summary.get("summary")}
         except Exception as exc:  # noqa: BLE001 - shown to the user
             report_job.update(state="failed", error=f"The report could not be built: {exc}")
+            return None
+
+    def scheduled_report(days: int):
+        """Weekly report from the scheduler (same job slot as the button, so never two at once)."""
+        with report_lock:
+            if report_job["state"] == "running":
+                return None
+            report_id = f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{secrets.token_hex(3)}"
+            report_job.update(state="running", id=report_id, error=None, author="weekly schedule",
+                              started=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+        return build_report(days, report_id)
+
+    if scheduler is not None and reports_dir is not None:
+        scheduler.report_hook = scheduled_report
+
+    @app.get("/api/reports/settings")
+    def api_report_settings():
+        if scheduler is None:
+            return jsonify({"enabled": False})
+        return jsonify({"enabled": True, **scheduler.settings()})
+
+    @app.post("/api/reports/settings")
+    def api_report_settings_set():
+        if scheduler is None or reports_dir is None:
+            return error("Weekly reports need scanning and the analyst data folder on this console.", 404)
+        from scheduler import ScheduleError
+        body = request.get_json(silent=True) or {}
+        try:
+            weekday = int(body.get("weekday", 0))
+        except (TypeError, ValueError):
+            weekday = -1
+        try:
+            return jsonify(scheduler.set_weekly_report(body.get("enabled") is True, weekday, str(body.get("at", "07:00"))))
+        except ScheduleError as exc:
+            return error(str(exc), 400)
+
+    # --------------------------------------------------------------- export
+    # CSV for asset registers and handover (opens in Excel). Device names and banners come from the
+    # network, so cells that a spreadsheet would run as a formula are prefixed with ' (CSV injection).
+    def csv_response(name: str, header: list[str], rows: list[list]):
+        import csv
+        import io
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(header)
+        for row in rows:
+            writer.writerow([csv_cell(v) for v in row])
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d")
+        return Response("\ufeff" + buf.getvalue(), mimetype="text/csv",
+                        headers={"Content-Disposition": f'attachment; filename="{name}-{stamp}.csv"'})
+
+    @app.get("/api/export/devices.csv")
+    def api_export_devices():
+        devices = current_devices()
+        return csv_response("devices", [
+            "IP address", "Name", "Type", "Maker", "MAC", "Open ports", "Worst problem", "Critical", "High",
+            "Medium", "Low", "Actively exploited", "In inventory", "Unknown device", "Seen by", "Last scanned",
+            "First seen", "Last seen"],
+            [[d["ip"], d.get("name"), d.get("type"), d.get("vendor"), d.get("mac"),
+              " ".join(map(str, d.get("open_ports") or [])), d.get("worst"),
+              *[(d.get("finding_counts") or {}).get(s, 0) for s in ("CRITICAL", "HIGH", "MEDIUM", "LOW")],
+              "yes" if d.get("kev") else "", "yes" if d.get("in_inventory") else "",
+              "yes" if d.get("unknown") else "", " ".join(d.get("seen_by") or []), d.get("scanned"),
+              d.get("first_seen"), d.get("last_seen")] for d in devices])
+
+    @app.get("/api/export/findings.csv")
+    def api_export_findings():
+        marks = {e["key"]: e for e in fix_status(memory.fix_marks(), finished_scans(all_scans_dir()))} if memory else {}
+        rows = []
+        for d in current_devices():
+            for f in d.get("findings") or []:
+                key = f"{f.get('host')}|{f.get('port')}|{f.get('title')}"
+                mark = marks.get(key) or {}
+                rows.append([f.get("host"), d.get("name"), f.get("port"), f.get("severity"), f.get("category"),
+                             f.get("title"), f.get("detail"), f.get("recommendation"),
+                             ((f.get("evidence") or {}).get("cve") if isinstance(f.get("evidence"), dict) else ""),
+                             "yes" if isinstance(f.get("evidence"), dict) and f["evidence"].get("kev") else "",
+                             d.get("scan_id"), mark.get("state", ""), mark.get("note", "")])
+        return csv_response("findings", ["IP address", "Device name", "Port", "Severity", "Category", "Title",
+                                         "Detail", "How to fix", "CVE", "Actively exploited", "Scan",
+                                         "Fix status", "Fix note"], rows)
 
     @app.get("/api/reports")
     def api_reports():
