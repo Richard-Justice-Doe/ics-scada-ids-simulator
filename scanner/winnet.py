@@ -191,3 +191,38 @@ def ping_many(ips: list[str], timeout: float = 1.0, progress=None) -> set[str]:
             if progress:
                 progress.add(1)
     return alive
+
+
+# ------------------------------------------------------------ fast refusals
+# Windows retries a connection attempt twice after the target refuses it (RST), so a closed
+# port takes about 2 s to report "refused". With the scanner's 1 s timeout that made closed
+# ports look silent (and devices with only closed ports look firewalled). SIO_TCP_INITIAL_RTO
+# with "no SYN retransmissions" makes a refusal immediate. Within a 1-2 s timeout Windows would
+# not have retransmitted a lost SYN anyway (initial RTO is 1 s or more), so nothing is lost.
+_SIO_TCP_INITIAL_RTO = 0x98000011
+_NO_SYN_RETRANSMISSIONS = 0xFE
+_UNSPECIFIED_RTT = 0xFFFF
+_rto_ok = IS_WINDOWS
+
+
+def fast_refusal(sock) -> None:
+    """Make `sock` (TCP, before connect) report a refused connection at once. No-op off Windows."""
+    global _rto_ok
+    if not _rto_ok:
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _Params(ctypes.Structure):
+            _fields_ = [("Rtt", ctypes.c_ushort), ("MaxSynRetransmissions", ctypes.c_ubyte)]
+
+        params = _Params(_UNSPECIFIED_RTT, _NO_SYN_RETRANSMISSIONS)
+        out = wintypes.DWORD()
+        rc = ctypes.WinDLL("ws2_32").WSAIoctl(ctypes.c_size_t(sock.fileno()), _SIO_TCP_INITIAL_RTO,
+                                              ctypes.byref(params), ctypes.sizeof(params), None, 0,
+                                              ctypes.byref(out), None, None)
+        if rc != 0:
+            _rto_ok = False  # older Windows without the option: keep the default behaviour
+    except (OSError, AttributeError, ValueError):
+        _rto_ok = False

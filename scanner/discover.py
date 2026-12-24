@@ -311,6 +311,7 @@ def connect_scan(jobs: dict[str, list[int]], *, timeout: float, parallel: int = 
                 return False
             record(ip, port, "silent")
             return True
+        winnet.fast_refusal(sock)
         sock.setblocking(False)
         try:
             err = sock.connect_ex((ip, port))
@@ -498,10 +499,18 @@ def _interrogate(sock: socket.socket, ip: str, port: int, timeout: float) -> dic
 def _probe(ip: str, port: int, timeout: float, interrogate: bool = True) -> tuple[str, dict]:
     """TCP connect. Returns ("open"|"closed"|"silent", service info)."""
     try:
-        sock = socket.create_connection((ip, port), timeout=timeout)
+        sock = socket.socket(socket.AF_INET6 if ":" in ip else socket.AF_INET, socket.SOCK_STREAM)
+    except OSError:
+        return "silent", {}
+    winnet.fast_refusal(sock)  # Windows: report a refusal at once, not after ~2 s of retries
+    sock.settimeout(timeout)
+    try:
+        sock.connect((ip, port))
     except ConnectionRefusedError:
+        sock.close()
         return "closed", {}
     except OSError:
+        sock.close()
         return "silent", {}
     with sock:
         info = {}

@@ -1,6 +1,9 @@
 """Suricata eve.json bridge (sensor/eve_bridge.py)."""
 import json
 import os
+import sys
+
+import pytest
 
 from eve_bridge import convert, follow
 
@@ -31,6 +34,8 @@ def test_non_alert_events_ignored():
     assert convert({"event_type": "flow"}) is None
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="rotation renames the file while it is open, which Windows forbids; "
+                    "the Suricata bridge runs on Linux sensors")
 def test_follow_reads_lines_and_rotation(tmp_path):
     path = tmp_path / "eve.json"
     path.write_text(json.dumps({"n": 1}) + "\n" + '{"n": 2', encoding="utf-8")

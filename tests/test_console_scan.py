@@ -1,6 +1,7 @@
 """The console's "Scan now" button: checks and a real end-to-end scan run."""
 import re
 import socket
+import sys
 import time
 from pathlib import Path
 
@@ -168,7 +169,7 @@ def test_one_scan_at_a_time_and_cancel(tmp_path, monkeypatch):
     import scan_runner
     real_popen = scan_runner.subprocess.Popen
     # Stand-in for a long scan: a process that just sleeps.
-    monkeypatch.setattr(scan_runner.subprocess, "Popen", lambda cmd, **kw: real_popen(["sleep", "30"], **kw))
+    monkeypatch.setattr(scan_runner.subprocess, "Popen", lambda cmd, **kw: real_popen([sys.executable, "-c", "import time; time.sleep(30)"], **kw))
     m = ScanManager(str(tmp_path / "s"), "127.0.0.0/8", scanner_home=str(ROOT))
 
     m.start(scope_text="127.0.0.1", ticket="T-1", authorized=True, operator="a")
