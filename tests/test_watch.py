@@ -259,3 +259,20 @@ def test_endpoints(tmp_path):
     data = c.get("/api/fixes").get_json()
     assert data["fixes"][0]["state"] == "pending" and data["summary"]["pending"] == 1
     assert post(c, "/api/fixes", {"host": PLC, "port": 502, "title": "x", "status": "accepted"}).status_code == 400
+
+
+def test_ask_ai_sees_changes_and_fix_tracking():
+    from analyst.assistant import build_context
+    changes = [{"created": "2026-12-24T02:40:00Z", "schedule_name": "Nightly",
+                "new_devices": [{"ip": NEW}], "new_ports": [{"ip": PLC, "ports": [80]}],
+                "new_problems": [{"host": PLC, "title": "Web admin without login"}]},
+               {"created": "2026-12-23T02:40:00Z", "schedule_name": "Nightly", "skipped": True, "reason": "console off"}]
+    fixes = [{"state": "not_fixed", "host": PC, "port": 445, "title": "SMB open"},
+             {"state": "accepted", "host": PLC, "port": None, "title": "Old OS", "note": "test bench"}]
+    ctx = build_context(devices=[], changes=changes, fixes=fixes)
+    assert ctx["recent_changes"][0]["new_devices"] == [NEW]
+    assert ctx["recent_changes"][0]["new_open_ports"] == {PLC: [80]}
+    assert ctx["recent_changes"][1]["skipped"] == "console off"
+    assert ctx["fix_tracking"]["still_present_after_fix"] == [f"{PC}:445 SMB open"]
+    assert ctx["fix_tracking"]["accepted_risks"] == [f"{PLC} Old OS (reason: test bench)"]
+    assert build_context(devices=[]) == build_context(devices=[], changes=[], fixes=[])  # stable when empty

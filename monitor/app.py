@@ -462,8 +462,10 @@ def create_app(
         """(devices, data block, learned examples): identical between questions while nothing changes."""
         devices = current_devices()
         reviews = read_incidents(reviews_path, sort_key="generated") if reviews_path else []
-        context = assistant.build_context(devices=devices, review=reviews[0] if reviews else None,
-                                          alerts=read_alerts(files)[:200], notes=memory.notes() if memory else [])
+        context = assistant.build_context(
+            devices=devices, review=reviews[0] if reviews else None, alerts=read_alerts(files)[:200],
+            notes=memory.notes() if memory else [], changes=scheduler.changes(limit=5) if scheduler else [],
+            fixes=fix_status(memory.fix_marks(), finished_scans(all_scans_dir())) if memory else [])
         learned = assistant.examples(memory.conversations(), memory.feedback()) if memory else {}
         return devices, context, learned
 

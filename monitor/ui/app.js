@@ -502,12 +502,7 @@
     for (const [k, v] of Object.entries(d.ics_identity || {})) add(k, v);
     add("Last scanned", d.scanned ? localTime(d.scanned) : (d.not_seen ? "" : "Never: run a scan to check its services"));
     body.append(kv);
-    if (scanId) {
-      const again = el("button", { type: "button", class: "secondary small rescan-btn", text: "Re-scan this device" });
-      again.addEventListener("click", () => rescanDevice(scanId, d));
-      body.append(el("div", { class: "rescan-row" }, again,
-        el("span", { class: "field-help", text: " Checks just this device again now, with this scan's ticket and settings (e.g. after a fix)." })));
-    }
+    body.append(el("div", { class: "rescan-row" }, explainButton(d)));
 
     if ((d.services || []).length) {
       body.append(el("h4", { class: "occ-title", text: "Services" }),
@@ -1131,6 +1126,13 @@
     const identity = d.ics_identity || {};
     if (Object.keys(identity).length) add("Controller identity", Object.entries(identity).map(([k, v]) => `${k}: ${v}`).join(", "));
     body.append(kv);
+    const actions = el("div", { class: "rescan-row" }, explainButton(d));
+    if (scanId) {
+      const again = el("button", { type: "button", class: "secondary small rescan-btn", text: "Re-scan this device" });
+      again.addEventListener("click", () => rescanDevice(scanId, d));
+      actions.append(again, el("span", { class: "field-help", text: " Re-scan checks just this device now, with this scan's ticket and settings (e.g. after a fix)." }));
+    }
+    body.append(actions);
 
     if ((d.services || []).length) {
       body.append(el("h4", { class: "occ-title", text: `Open ports and software (${d.services.length})` }));
@@ -1172,6 +1174,20 @@
     }
     card.append(body);
     return card;
+  }
+
+  // "Explain this device": ask the AI about one device (its IP in the question pulls in its full details).
+  function explainButton(d) {
+    const b = el("button", { type: "button", class: "secondary small", text: "Explain with AI" });
+    b.addEventListener("click", (e) => {
+      e.preventDefault();
+      const name = d.display_name || d.name;
+      showTab("ask");
+      $("ask-input").value = `Explain device ${d.ip}${name && name !== d.ip ? ` (${name})` : ""}: what is it, `
+        + "what are its main risks, and what should we do first?";
+      askQuestion();
+    });
+    return b;
   }
 
   async function rescanDevice(scanId, d) {
