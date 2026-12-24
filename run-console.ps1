@@ -113,6 +113,7 @@ $env:PYTHONPATH = "$Repo;$Repo\shared"
 $env:PYTHONUNBUFFERED = "1"
 $env:DASHBOARD_USER = $User
 $env:DASHBOARD_PASSWORD_HASH = $PasswordHash
+$env:DASHBOARD_USERS_FILE = Join-Path $DataDir "users.json"   # extra accounts (viewer / engineer / admin)
 $env:DASHBOARD_BIND = $Bind
 $env:DASHBOARD_PORT = "$Port"
 Remove-Item Env:DASHBOARD_ALLOW_NO_AUTH -ErrorAction SilentlyContinue

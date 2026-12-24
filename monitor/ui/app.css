@@ -458,3 +458,8 @@ a.button.small { padding: 3px 10px; font-size: 13px; }
 .map-node.unknown { stroke: #cf222e; stroke-width: 2.5; }
 .map-node:hover, .map-node:focus { stroke: #1f2328; stroke-width: 2.5; outline: none; }
 .map-label { font-size: 12px; fill: currentColor; opacity: .8; }
+
+/* ---- roles: hide what this account cannot use (the server enforces it) ---- */
+.role-not-admin #schedule-btn, .role-not-admin #windows-save, .role-not-admin #window-add,
+.role-not-admin #weekly-wrap, .role-not-admin #vulndb-btn { display: none !important; }
+.role-viewer #report-btn, .role-viewer .review-actions, .role-viewer #note-form, .role-viewer .feedback { display: none !important; }

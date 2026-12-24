@@ -41,7 +41,7 @@ from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
-from flask import Flask, Response, jsonify, render_template, request, send_file, stream_with_context
+from flask import Flask, Response, g, jsonify, render_template, request, send_file, stream_with_context
 from werkzeug.security import check_password_hash, generate_password_hash
 
 try:  # sensor image: shared/ is on PYTHONPATH
@@ -247,6 +247,7 @@ def create_app(
     ollama_url: str = "http://localhost:11434",
     ollama_model: str = "",
     scheduler=None,
+    users_file: str | None = None,
 ) -> Flask:
     if not allow_no_auth and not (user and password_hash):
         raise ValueError("dashboard credentials required (or allow_no_auth for the lab)")
@@ -258,6 +259,8 @@ def create_app(
     if memory_dir is None and reviews_path:
         memory_dir = os.path.dirname(os.path.abspath(reviews_path))
     memory = SiteMemory(memory_dir) if memory_dir else None
+    from users import UserError, UserStore, allowed, required_role
+    users = UserStore(users_file, admin_user=user or "", admin_hash=password_hash or "")
 
     def current_user() -> str:
         auth = request.authorization
@@ -270,20 +273,21 @@ def create_app(
     def require_auth():
         if request.path == "/healthz":
             return None
-        if not allow_no_auth:
+        if allow_no_auth:
+            g.role = "admin"  # lab mode only
+        else:
             auth = request.authorization
-            ok = (
-                auth is not None and auth.username is not None and auth.password is not None
-                and hmac.compare_digest(auth.username.encode(), user.encode())
-                and check_password_hash(password_hash, auth.password)
-            )
-            if not ok:
+            g.role = users.authenticate(auth.username if auth else None, auth.password if auth else None)
+            if g.role is None:
                 return Response("Authentication required\n", 401,
                                 {"WWW-Authenticate": 'Basic realm="ICS Security Console", charset="UTF-8"'})
         if request.method == "POST":
             sent = request.headers.get("X-CSRF-Token", "")
             if not hmac.compare_digest(sent.encode(), csrf_token.encode()):
                 return error("Security check failed. Reload the page and try again.", 403)
+        if not allowed(g.role, request.method, request.path):
+            need = required_role(request.method, request.path)
+            return error(f"Your role ({g.role}) cannot do this; it needs {need}. Ask an admin.", 403)
         return None
 
     @app.after_request
@@ -306,7 +310,7 @@ def create_app(
         scan = (scan_manager.config() if scan_manager else
                 {"enabled": False, "reason": "Scanning is turned off here. Passive sensors never send "
                  "traffic. Run the console on your assessment host with SCAN_ENABLED=1 to scan."})
-        return jsonify({"site": site_name, "user": current_user(), "alert_info": ALERT_INFO,
+        return jsonify({"site": site_name, "user": current_user(), "role": g.role, "alert_info": ALERT_INFO,
                         "severities": SEVERITIES, "scan": scan})
 
     @app.get("/api/alerts")
@@ -399,6 +403,34 @@ def create_app(
                 audit_chain.append(path, event)
             except OSError:
                 pass
+
+    # ---------------------------------------------------------------- users
+    @app.get("/api/users")
+    def api_users():
+        if g.role != "admin":
+            return error("Only admins can see the user list.", 403)
+        return jsonify({"users": users.list(), "file": bool(users.path), "roles": ["viewer", "engineer", "admin"]})
+
+    @app.post("/api/users")
+    def api_user_save():
+        body = request.get_json(silent=True) or {}
+        try:
+            saved = users.save(str(body.get("name", "")), str(body.get("role", "")), body.get("password") or None,
+                               current_user())
+        except UserError as exc:
+            return error(str(exc), 400)
+        audit({"event": "user_saved", "user": saved["name"], "role": saved["role"],
+               "password_changed": bool(body.get("password")), "operator": current_user()})
+        return jsonify(saved), 201
+
+    @app.post("/api/users/<name>/delete")
+    def api_user_delete(name):
+        try:
+            users.delete(name, current_user())
+        except UserError as exc:
+            return error(str(exc), 400)
+        audit({"event": "user_deleted", "user": name, "operator": current_user()})
+        return jsonify({"deleted": name})
 
     @app.get("/api/audit/verify")
     def api_audit_verify():
@@ -1057,7 +1089,7 @@ def main(argv: list[str]) -> int:
                      memory_dir=os.environ.get("ANALYST_MEMORY_DIR") or None,
                      ollama_url=os.environ.get("OLLAMA_URL", "http://localhost:11434"),
                      ollama_model=os.environ.get("OLLAMA_MODEL", ""),
-                     scheduler=scheduler)
+                     scheduler=scheduler, users_file=os.environ.get("DASHBOARD_USERS_FILE") or None)
     app.run(host=os.environ.get("DASHBOARD_BIND", "0.0.0.0"),
             port=int(os.environ.get("DASHBOARD_PORT", "8080")),
             ssl_context=ssl_context, threaded=True, debug=False)

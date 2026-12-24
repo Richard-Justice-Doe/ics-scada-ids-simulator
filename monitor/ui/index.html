@@ -451,6 +451,22 @@
 
     <!-- ============================== HELP ============================== -->
     <section class="panel" id="panel-help" role="tabpanel" hidden>
+      <div class="card" id="users-card" hidden>
+        <h2>Users and roles</h2>
+        <p class="muted"><strong>Viewer</strong>: sees everything and can ask the AI. <strong>Engineer</strong>: also scans, analyses
+          captures, marks fixes, writes notes and reports. <strong>Admin</strong>: also manages schedules, production-critical
+          windows, weekly reports, vulnerability data and users.</p>
+        <div class="table-wrap"><table class="history"><thead><tr><th>User</th><th>Role</th><th></th></tr></thead>
+          <tbody id="users-body"></tbody></table></div>
+        <form class="report-form" id="user-form" autocomplete="off">
+          <input id="user-name" maxlength="64" placeholder="User name" autocomplete="off">
+          <select id="user-role"><option value="viewer">Viewer</option><option value="engineer">Engineer</option><option value="admin">Admin</option></select>
+          <input id="user-pass" type="password" placeholder="Password (12+ characters)" autocomplete="new-password">
+          <button type="submit" class="primary small">Add or update user</button>
+        </form>
+        <p class="field-help">To change a role, enter the existing name with the new role (leave the password empty to keep it).</p>
+        <p class="form-error" id="user-error" role="alert" hidden></p>
+      </div>
       <div class="grid2">
         <div class="card">
           <h2>What the colours mean</h2>

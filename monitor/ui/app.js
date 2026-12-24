@@ -1271,7 +1271,7 @@
     if (Object.keys(identity).length) add("Controller identity", Object.entries(identity).map(([k, v]) => `${k}: ${v}`).join(", "));
     body.append(kv);
     const actions = el("div", { class: "rescan-row" }, explainButton(d));
-    if (scanId) {
+    if (scanId && can("engineer")) {
       const again = el("button", { type: "button", class: "secondary small rescan-btn", text: "Re-scan this device" });
       again.addEventListener("click", () => rescanDevice(scanId, d));
       actions.append(again, el("span", { class: "field-help", text: " Re-scan checks just this device now, with this scan's ticket and settings (e.g. after a fix)." }));
@@ -1423,8 +1423,59 @@
       fix.append(el("strong", { text: "How to fix: " }), document.createTextNode(f.recommendation));
       card.append(fix);
     }
-    if (scanId && f.host && f.severity !== "INFO" && fixesEnabled) card.append(fixBlock(f, scanId));
+    if (scanId && f.host && f.severity !== "INFO" && fixesEnabled && can("engineer")) card.append(fixBlock(f, scanId));
     return card;
+  }
+
+  // ------------------------------------------------------------ roles / users
+  const ROLE_RANK = { viewer: 0, engineer: 1, admin: 2 };
+  const can = (role) => ROLE_RANK[(meta && meta.role) || "viewer"] >= ROLE_RANK[role];
+
+  // Hide what this role cannot use (the server refuses it anyway).
+  function applyRole() {
+    const engineer = can("engineer"), admin = can("admin");
+    document.body.classList.toggle("role-viewer", !engineer);
+    document.body.classList.toggle("role-not-admin", !admin);
+    if (!engineer) {
+      for (const id of ["scan-form", "capture-form"]) $(id).hidden = true;
+      const note = $("scan-disabled");
+      note.textContent = "Your account is a viewer: you can see results, reports and the AI, but scans and changes need an engineer.";
+      note.hidden = false;
+    }
+    $("users-card").hidden = !admin;
+    if (admin) loadUsers();
+  }
+
+  async function loadUsers() {
+    let data;
+    try { data = await api("/api/users"); } catch (_) { return; }
+    $("users-body").replaceChildren(...data.users.map((u) => {
+      const del = u.built_in ? el("span", { class: "field-help", text: "built-in" })
+        : el("button", { type: "button", class: "linkish", text: "Delete" });
+      if (!u.built_in) {
+        del.addEventListener("click", async () => {
+          if (!window.confirm(`Delete user ${u.name}?`)) return;
+          try { await api(`/api/users/${encodeURIComponent(u.name)}/delete`, { method: "POST" }); loadUsers(); } catch (ex) { toast(ex.message); }
+        });
+      }
+      return el("tr", {}, el("td", { text: u.name }), el("td", { text: u.role }), el("td", {}, del));
+    }));
+    $("user-form").hidden = !data.file;
+  }
+
+  async function saveUser(e) {
+    e.preventDefault();
+    $("user-error").hidden = true;
+    try {
+      await api("/api/users", { method: "POST", body: JSON.stringify({
+        name: $("user-name").value, role: $("user-role").value, password: $("user-pass").value }) });
+      $("user-pass").value = "";
+      toast("User saved");
+      loadUsers();
+    } catch (ex) {
+      $("user-error").textContent = ex.message;
+      $("user-error").hidden = false;
+    }
   }
 
   // ------------------------------------------------------------ audit log
@@ -1686,9 +1737,9 @@
         b.addEventListener("click", () => scheduleAction(sc, action));
         buttons.append(b);
       };
-      if (!sc.expired) btn("Run now", "run");
-      if (!sc.expired) btn(sc.enabled ? "Pause" : "Resume", sc.enabled ? "pause" : "resume");
-      btn("Delete", "delete", "danger small");
+      if (!sc.expired && can("engineer")) btn("Run now", "run");
+      if (!sc.expired && can("admin")) btn(sc.enabled ? "Pause" : "Resume", sc.enabled ? "pause" : "resume");
+      if (can("admin")) btn("Delete", "delete", "danger small");
       return el("div", { class: `schedule${sc.enabled && !sc.expired ? "" : " paused"}` },
         el("div", { class: "schedule-head" },
           el("strong", { text: sc.name }),
@@ -2117,6 +2168,8 @@
       return;
     }
     setupScan();
+    applyRole();
+    $("user-form").addEventListener("submit", saveUser);
     setupTargets();
     setupSchedules();
     $("report-btn").addEventListener("click", writeReport);
