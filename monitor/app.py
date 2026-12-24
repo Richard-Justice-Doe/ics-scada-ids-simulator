@@ -725,13 +725,15 @@ def create_app(
         return csv_response("devices", [
             "IP address", "Name", "Type", "Maker", "MAC", "Open ports", "Worst problem", "Critical", "High",
             "Medium", "Low", "Actively exploited", "In inventory", "Unknown device", "Seen by", "Last scanned",
-            "First seen", "Last seen"],
+            "First seen", "Last seen", "Firmware", "Firmware seen since", "Approved firmware", "Firmware behind"],
             [[d["ip"], d.get("name"), d.get("type"), d.get("vendor"), d.get("mac"),
               " ".join(map(str, d.get("open_ports") or [])), d.get("worst"),
               *[(d.get("finding_counts") or {}).get(s, 0) for s in ("CRITICAL", "HIGH", "MEDIUM", "LOW")],
               "yes" if d.get("kev") else "", "yes" if d.get("in_inventory") else "",
               "yes" if d.get("unknown") else "", " ".join(d.get("seen_by") or []), d.get("scanned"),
-              d.get("first_seen"), d.get("last_seen")] for d in devices])
+              d.get("first_seen"), d.get("last_seen"), (d.get("firmware") or {}).get("version"),
+              (d.get("firmware") or {}).get("since"), (d.get("firmware") or {}).get("latest"),
+              {True: "yes", False: "no"}.get((d.get("firmware") or {}).get("behind"), "")] for d in devices])
 
     @app.get("/api/export/findings.csv")
     def api_export_findings():

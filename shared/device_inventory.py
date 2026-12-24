@@ -221,9 +221,15 @@ def build_devices(*, baseline: dict | None = None, alerts: list[dict] | None = N
 
 def network_devices(*, baseline_path: str | None = None, alerts: list[dict] | None = None,
                     scans_dir: str | None = None, inventory_path: str | None = None) -> list[dict]:
-    """build_devices() from file locations (any of them may be missing)."""
-    return build_devices(baseline=load_baseline(baseline_path), alerts=alerts,
-                         scans=finished_scans(scans_dir), assets=load_assets(inventory_path))
+    """build_devices() from file locations (any of them may be missing), with firmware tracking."""
+    try:
+        import firmware
+    except ImportError:
+        from shared import firmware
+    scans = finished_scans(scans_dir)
+    devices = build_devices(baseline=load_baseline(baseline_path), alerts=alerts, scans=scans,
+                            assets=load_assets(inventory_path))
+    return firmware.annotate(devices, scans, firmware.load_targets(inventory_path))
 
 
 def summarize_devices(devices: list[dict]) -> dict:

@@ -77,6 +77,12 @@ def _device(d: dict, detailed: bool) -> dict:
              "open_ports": (d.get("open_ports") or [])[:15], "talks_to": (d.get("talks_to") or [])[:8]}
     if d.get("cves"):
         brief["cves"] = d["cves"][:6]
+    if d.get("firmware"):
+        fw = d["firmware"]
+        brief["firmware"] = {k: fw.get(k) for k in ("version", "model", "since", "unchanged_days", "latest", "behind")
+                             if fw.get(k) is not None}
+        if fw.get("changes"):
+            brief["firmware"]["last_change"] = fw["changes"][-1]
     if d.get("alerts"):
         brief["alerts_raised"] = d["alerts"]
     items = []
@@ -105,6 +111,8 @@ def _change(c: dict) -> dict:
             out[key] = [d.get("ip") for d in c[key]][:8]
     if c.get("new_ports"):
         out["new_open_ports"] = {p["ip"]: p["ports"] for p in c["new_ports"][:8]}
+    if c.get("firmware_changes"):
+        out["firmware_changes"] = [f"{f['ip']}: {f['from']} -> {f['to']}" for f in c["firmware_changes"][:5]]
     for key in ("new_problems", "fixed_problems"):
         if c.get(key):
             out[key] = [f"{f.get('host')}: {_clip(f.get('title'), 90)}" for f in c[key][:5]]

@@ -17,6 +17,7 @@ from collections import Counter
 
 from scanner import cve_feed
 from scanner.discover import ICS_PORTS, Host
+from scanner.defaults import default_credential_findings
 from scanner.fingerprint import INDUSTRIAL_PORTS, guess_type, mac_vendor
 from scanner.findings import SEVERITY_ORDER, Finding
 from scanner.signatures import builtin_matches, match_cves
@@ -278,6 +279,8 @@ def _assess_host(host: Host, cache: dict | None, inventory: dict | None) -> list
                 recommendation=sig.get("recommendation", "Patch/upgrade firmware."),
                 evidence={"advisory": sig["id"], "matched": identity},
             ))
+
+    out.extend(default_credential_findings(host, mac_vendor(host.mac, (cache or {}).get("oui"))))
 
     cpe = (known or {}).get("cpe")
     if cache and cpe:

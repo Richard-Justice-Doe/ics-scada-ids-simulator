@@ -138,7 +138,7 @@ def compare(current: Path, previous: Path | None, inventory: dict | None = None)
     if previous is None:
         return {"first_run": True, "devices": len(now_dev), "problems": len(now_prob),
                 "new_devices": [], "missing_devices": [], "new_ports": [], "closed_ports": [],
-                "new_problems": [], "fixed_problems": [], "change_count": 0}
+                "new_problems": [], "fixed_problems": [], "firmware_changes": [], "change_count": 0}
     old_dev, old_prob = _devices(previous), _problems(previous)
     new_ports, closed_ports = [], []
     for ip in sorted(set(now_dev) & set(old_dev)):
@@ -148,6 +148,11 @@ def compare(current: Path, previous: Path | None, inventory: dict | None = None)
         if b - a:
             closed_ports.append({"ip": ip, "ports": sorted(b - a)})
     both = set(now_dev) & set(old_dev)
+    try:
+        from firmware import changes_between
+    except ImportError:
+        from shared.firmware import changes_between
+    firmware_changes = changes_between(old_dev, now_dev)
     new_problems = sorted((_brief_problem(f) for k, f in now_prob.items() if k not in old_prob),
                           key=lambda f: SEV_ORDER.get(f["severity"], 9))
     fixed = [_brief_problem(f) for k, f in old_prob.items() if k not in now_prob and f.get("host") in both]
@@ -165,11 +170,13 @@ def compare(current: Path, previous: Path | None, inventory: dict | None = None)
         "rogue_devices": sum(bool(d.get("rogue")) for d in new_devices),
         "missing_devices": [_brief_device(old_dev[ip]) for ip in sorted(set(old_dev) - set(now_dev))],
         "new_ports": new_ports, "closed_ports": closed_ports,
-        "new_problems": new_problems, "fixed_problems": fixed,
+        "new_problems": new_problems, "fixed_problems": fixed, "firmware_changes": firmware_changes,
     }
     rec["change_count"] = sum(len(rec[k]) for k in ("new_devices", "missing_devices", "new_ports",
-                                                     "closed_ports", "new_problems", "fixed_problems"))
-    for k in ("new_devices", "missing_devices", "new_ports", "closed_ports", "new_problems", "fixed_problems"):
+                                                     "closed_ports", "new_problems", "fixed_problems",
+                                                     "firmware_changes"))
+    for k in ("new_devices", "missing_devices", "new_ports", "closed_ports", "new_problems", "fixed_problems",
+              "firmware_changes"):
         rec[k] = rec[k][:MAX_LISTED]
     return rec
 
@@ -186,13 +193,15 @@ def change_text(record: dict) -> str:
     parts = []
     for key, label in (("new_devices", "new device(s)"), ("missing_devices", "missing device(s)"),
                        ("new_ports", "device(s) with newly open ports"), ("new_problems", "new problem(s)"),
-                       ("fixed_problems", "problem(s) fixed"), ("closed_ports", "device(s) with closed ports")):
+                       ("fixed_problems", "problem(s) fixed"), ("closed_ports", "device(s) with closed ports"),
+                       ("firmware_changes", "firmware change(s)")):
         if record.get(key):
             parts.append(f"{len(record[key])} {label}")
     lines = [f"{name}: " + ", ".join(parts) + "."]
     lines += [f"ROGUE DEVICE {d['ip']}: {'; '.join(d['rogue'])}" for d in record.get("new_devices", []) if d.get("rogue")][:5]
     lines += [f"NEW DEVICE {d['ip']} {d.get('type') or ''} {d.get('vendor') or ''}".rstrip()
               for d in record.get("new_devices", []) if not d.get("rogue")][:5]
+    lines += [f"FIRMWARE CHANGED {f['ip']}: {f['from']} -> {f['to']}" for f in record.get("firmware_changes", [])[:5]]
     lines += [f"NEW PORTS {p['ip']}: {', '.join(map(str, p['ports']))}" for p in record.get("new_ports", [])[:5]]
     lines += [f"[{f['severity']}] {f['host']}: {f['title']}" for f in record.get("new_problems", [])[:5]]
     return "\n".join(lines)

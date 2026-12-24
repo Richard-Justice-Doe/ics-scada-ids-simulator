@@ -476,6 +476,9 @@
     if (d.unknown) tags.push(el("span", { class: "tag warn", text: "Unknown device" }));
     if (d.kev) tags.push(el("span", { class: "tag bad", text: "Actively exploited" }));
     if (d.not_seen) tags.push(el("span", { class: "tag", text: "Listed, not seen" }));
+    const fw = d.firmware;
+    if (fw && fw.behind) tags.push(el("span", { class: "tag warn", text: "Firmware behind" }));
+    if (fw && (fw.changes || []).length) tags.push(el("span", { class: "tag warn", text: "Firmware changed" }));
     const label = d.name && d.name !== d.ip ? `${d.name} (${d.ip})` : d.ip;
     const sub = [d.type, d.vendor, (d.open_ports || []).length ? `ports ${d.open_ports.slice(0, 8).join(", ")}${d.open_ports.length > 8 ? "…" : ""}` : null,
       `seen by ${(d.seen_by || []).map((x) => SEEN_TEXT[x] || x).join(", ")}`].filter(Boolean).join("  ·  ");
@@ -500,6 +503,14 @@
     add("Talks to (Modbus)", d.talks_to, true);
     add("Alerts from it", Object.entries(d.alerts || {}).map(([t, n]) => `${info(t).title} ×${n}`));
     for (const [k, v] of Object.entries(d.ics_identity || {})) add(k, v);
+    if (fw) {
+      add("Firmware", `${fw.version}${fw.since ? `, seen since ${localTime(fw.since)}` : ""}`
+        + (fw.unchanged_days != null ? ` (unchanged for ${fw.unchanged_days} days)` : "")
+        + (fw.latest ? `. Site's approved version: ${fw.latest}${fw.behind ? " (this device is behind)" : fw.behind === false ? " (up to date)" : ""}` : ""));
+      if ((fw.changes || []).length) {
+        add("Firmware changes", fw.changes.map((c) => `${c.from} → ${c.to} (${localTime(c.at)})`).join(", "));
+      }
+    }
     add("Last scanned", d.scanned ? localTime(d.scanned) : (d.not_seen ? "" : "Never: run a scan to check its services"));
     body.append(kv);
     body.append(el("div", { class: "rescan-row" }, explainButton(d)));
@@ -1472,6 +1483,7 @@
     const parts = [
       [(c.new_devices || []).filter((d) => d.rogue), "possible rogue device"],
       [(c.new_devices || []).filter((d) => !d.rogue), "new device"], [c.missing_devices, "missing device"], [c.new_ports, "device with newly open ports"],
+      [c.firmware_changes, "firmware change"],
       [c.new_problems, "new problem"], [c.fixed_problems, "problem fixed"], [c.closed_ports, "device with closed ports"],
     ].filter(([list]) => list && list.length).map(([list, label]) => `${list.length} ${label}${list.length === 1 ? "" : "s"}`);
     return `${parts.join(", ")}.`;
@@ -1487,6 +1499,9 @@
         + `${d.open_ports && d.open_ports.length ? `, ports ${d.open_ports.join(", ")}` : ""}`]);
     }
     for (const d of c.missing_devices || []) items.push(["warn", `Missing: ${d.ip}${d.name ? ` (${d.name})` : ""} did not answer this time`]);
+    for (const f of c.firmware_changes || []) {
+      items.push(["warn", `Firmware changed on ${f.ip}${f.model ? ` (${f.model})` : ""}: ${f.from} → ${f.to}. Was this planned maintenance?`]);
+    }
     for (const p of c.new_ports || []) items.push(["bad", `${p.ip}: newly open port${p.ports.length === 1 ? "" : "s"} ${p.ports.join(", ")}`]);
     for (const f of c.new_problems || []) items.push(["bad", `New ${titleCase(sevNorm(f.severity))}: ${f.host}${f.port ? `:${f.port}` : ""} ${f.title}`]);
     for (const f of c.fixed_problems || []) items.push(["ok", `Fixed: ${f.host}${f.port ? `:${f.port}` : ""} ${f.title}`]);

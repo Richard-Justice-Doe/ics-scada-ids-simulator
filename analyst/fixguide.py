@@ -76,6 +76,14 @@ GUIDES: tuple[Guide, ...] = (
           "conduit; enable the controller's access-protection / CPU password where supported.",
           "Confirm which engineering tools and HMIs use this protocol before blocking it.",
           "IEC 62443-3-3 SR 5.1, SR 1.1; NIST SP 800-82r3"),
+    Guide("default-password", r"Default password risk",
+          "Log in with the site's credentials and confirm the factory password was changed; if not, change it "
+          "now and record it in the site's password vault.",
+          "Use individual accounts where the device supports them, disable unused services (telnet, FTP, web "
+          "admin on the plant network) and allow management only from engineering hosts.",
+          "Check that no HMI, historian or vendor tool logs in with the old password before changing it, or "
+          "those connections will stop.",
+          "IEC 62443-3-3 SR 1.5 (authenticator management), SR 1.1; NIST SP 800-82r3 6.2.1"),
     # ------------------------------------------------- seen in traffic captures
     Guide("internet-inbound", r"used from the internet",
           "Block the port at the site firewall now; this controller is reachable from anywhere.",
