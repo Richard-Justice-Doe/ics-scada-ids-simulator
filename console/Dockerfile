@@ -8,7 +8,7 @@ RUN pip install --no-cache-dir -r /app/requirements.txt
 
 COPY shared/ /app/shared/
 COPY scanner/ /app/scanner/
-COPY monitor/app.py monitor/scan_runner.py monitor/scheduler.py monitor/users.py /app/
+COPY monitor/app.py monitor/scan_runner.py monitor/scheduler.py monitor/users.py monitor/sites.py /app/
 # The sensor's Modbus detection engine, for passive analysis of uploaded traffic captures.
 COPY monitor/engine.py monitor/baseline.py /app/
 # Ask AI tab and live AI status (talks to the Ollama server in OLLAMA_URL).

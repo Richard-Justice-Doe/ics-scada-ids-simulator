@@ -21,6 +21,10 @@
   powershell -ExecutionPolicy Bypass -File .\run-console.ps1
 .EXAMPLE
   .\run-console.ps1 -Model qwen3:8b -Inventory C:\sites\plant-a\site.toml -SiteName "Plant A"
+.EXAMPLE
+  .\run-console.ps1 -Site "Plant A"          # Plant A's data only, in %LOCALAPPDATA%\ICS-Console\sites\plant-a
+  .\run-console.ps1 -Site "Plant B" -Port 8091
+  .\run-console.ps1 -ListSites
 #>
 [CmdletBinding()]
 param(
@@ -33,6 +37,10 @@ param(
     # Optional site.toml / inventory.toml with [[assets]]: names devices and flags unknown ones.
     [string]$Inventory = "",
     [string]$SiteName = "",
+    # One folder per customer site: scans, AI memory, schedules, audit log and users are kept apart.
+    # A site.toml placed in that folder is used as its inventory when -Inventory is not given.
+    [string]$Site = "",
+    [switch]$ListSites,
     [string]$DataDir = (Join-Path $env:LOCALAPPDATA "ICS-Console"),
     [switch]$ResetPassword,
     [switch]$NoBrowser
@@ -43,6 +51,21 @@ $Repo = $PSScriptRoot
 $Venv = Join-Path $DataDir "venv"
 $Python = Join-Path $Venv "Scripts\python.exe"
 $HashFile = Join-Path $DataDir "password.hash"
+$Root = $DataDir   # shared by all sites: Python environment, console password, vulnerability database
+if ($ListSites) {
+    if (-not (Test-Path $Python)) { Write-Host "No sites yet."; exit 0 }
+    & $Python (Join-Path $Repo "monitor\sites.py") $Root
+    exit 0
+}
+if ($Site) {
+    $SiteId = (($Site.ToLower() -replace '[^a-z0-9]+', '-').Trim('-'))
+    if ($SiteId.Length -gt 60) { $SiteId = $SiteId.Substring(0, 60) }
+    if (-not $SiteId) { throw "Use letters or digits in the site name." }
+    $DataDir = Join-Path (Join-Path $Root "sites") $SiteId
+    if (-not $SiteName) { $SiteName = $Site }
+    $siteToml = Join-Path $DataDir "site.toml"
+    if (-not $Inventory -and (Test-Path $siteToml)) { $Inventory = $siteToml }
+}
 
 function Write-Step($text) { Write-Host "==> $text" -ForegroundColor Cyan }
 
@@ -124,7 +147,8 @@ $env:DASHBOARD_ALERT_FILES = Join-Path $DataDir "alerts.jsonl"
 $env:SCAN_ENABLED = "1"
 $env:SCANNER_HOME = $Repo
 $env:SCAN_OUTPUT_DIR = Join-Path $DataDir "scans"
-$env:SCAN_CVE_CACHE = Join-Path $DataDir "cve_cache.json"
+$env:SCAN_CVE_CACHE = Join-Path $Root "cve_cache.json"
+if ($Site) { $env:SITE_ID = $SiteId } else { Remove-Item Env:SITE_ID -ErrorAction SilentlyContinue }
 if ($Inventory) {
     if (-not (Test-Path $Inventory)) { throw "Inventory file not found: $Inventory" }
     $env:SCAN_INVENTORY = (Resolve-Path $Inventory).Path

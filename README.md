@@ -249,6 +249,76 @@ top, and that summary is checked: if it mentions any number or date that is not 
 withheld and a rule-based summary is used instead. Open the report and print it to PDF, or download
 it as Markdown.
 
+**Weekly report** (Ask AI tab): turn it on and pick a day and hour. The same report is then written
+automatically and, if `CHANGE_WEBHOOK_URL` is set, its summary is posted there.
+
+### More tools on the Devices and Scan tabs
+
+- **Export CSV**: devices and findings as spreadsheet files for Excel. Cells that start with
+  `= + - @` are quoted so a spreadsheet never runs them as formulas.
+- **Explain this device**: opens Ask AI with a question about that one device.
+- **Scan presets**: built-in presets (PLC audit, Wi-Fi access point check, server sweep, full inventory, …) and your own,
+  saved in the browser. A preset fills in the form. Scope, ticket and "authorized" are never saved.
+- **Desktop notifications**: click *Turn on desktop notifications* to get a browser notification when
+  a scan finishes or a scheduled scan finds changes or a possible rogue device.
+- **Network map** (Devices tab): devices grouped by kind, coloured by their worst problem, with devices missing from the inventory drawn larger.
+- **Firmware tracking**: the firmware version a scan reads from each device is recorded, and changes
+  between scans are reported. Add `[[firmware]]` entries (`model`, `latest`, optional `vendor`) to
+  site.toml to flag devices behind the version you expect.
+- **Default-password risk**: a device whose make is known to ship with a default password, and which
+  has a management port open, gets a MEDIUM "check that the default password was changed" finding.
+  The scanner **never tries to log in** and contains no passwords: confirm on the device itself.
+
+### Rogue devices and maintenance windows
+
+Scheduled scans flag a **rogue device** when it is not in the `-Inventory` list, when it looks like
+an access point or network device that nobody listed, or when its network-card maker has never been
+seen on this network before. Each alert says which of these applied.
+
+**Maintenance windows** (Watch the network) are times when the plant must not be scanned, for
+example during a batch run or Monday 06:00 to 08:00. Scheduled runs that fall inside a window are
+skipped and logged, a schedule cannot be set inside one, and a manual scan asks you to confirm.
+
+### Compliance view (IEC 62443 / NIST CSF 2.0)
+
+The **Compliance** tab maps each finding to IEC 62443-3-3 system requirements and NIST CSF 2.0
+outcomes, so you can see which controls have open gaps. A control with no findings shows *no gaps
+found*, never *compliant*: a scan cannot prove compliance, it can only show problems it saw.
+
+### Audit log and user roles
+
+Every scan, capture, schedule change, fix mark, report and user change is written to `audit.jsonl`
+as a **hash chain**: each entry includes the hash of the one before, and a scan's entry includes
+the SHA-256 of its findings, device list and report. **Scan network → Audit log → Verify** shows
+whether any entry was changed or removed. The log can be downloaded for an auditor.
+
+The console has three roles. The built-in user (`admin`) is an admin. Add others in **Help → Users**.
+
+| Role | Can do |
+|---|---|
+| viewer | see everything, Ask AI |
+| engineer | also scan, upload captures, mark fixes, re-scan, write reports, download the audit log |
+| admin | also manage schedules, maintenance windows, the weekly report, the vulnerability database and users |
+
+The server enforces roles, not just the page. Only password hashes are stored, in `users.json`.
+
+### Several customer sites (multi-site)
+
+Give each site its own data folder so results never mix:
+
+```powershell
+.\run-console.ps1 -Site "Plant A"                  # %LOCALAPPDATA%\ICS-Console\sites\plant-a
+.\run-console.ps1 -Site "Plant B" -Port 8091       # both can run at the same time
+.\run-console.ps1 -ListSites
+```
+
+Each site has its own scans, AI memory and reviews, schedules, maintenance windows, audit log and
+user accounts. A `site.toml` inside the site's folder is used as its inventory automatically. The
+Python environment, the console password and the vulnerability database are shared. Every scan
+records its site name, and the CSV files are named after the site. The first start marks the folder
+with a `site.json` file. A console started for a different site, or with no site, refuses to open
+a marked folder. Without `-Site`, everything works as before in `%LOCALAPPDATA%\ICS-Console`.
+
 ### Plants that do not allow scanning: analyse a traffic capture
 
 On the **Scan network** tab, **Analyse a traffic capture** accepts a `.pcap` or `.pcapng` file.

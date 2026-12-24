@@ -73,7 +73,9 @@ class ScanManager:
         max_seconds: float = 0,
         python: str = sys.executable,
         detect=local_networks,
+        site: str = "",
     ):
+        self.site = site  # stamped into every scan's meta.json (multi-site)
         self.detected = detect()
         spec = (allowed_scopes or "").strip()
         if spec.lower() in ("", "auto"):
@@ -267,6 +269,7 @@ class ScanManager:
                 "ticket": ticket, "operator": operator, "gentle": gentle, "modbus_probe": modbus_probe,
                 "profile": profile, "target": target, "target_label": TARGETS[target]["label"],
                 "started": _utc(), "finished": None, "returncode": None, "summary": None,
+                **({"site": self.site} if self.site else {}),
                 **(extra_meta or {}),
             }
             return self._launch(scan_dir, cmd, meta)
@@ -350,6 +353,7 @@ class ScanManager:
                 "capture_file": name, "capture_bytes": size, "addresses": 0,
                 "ticket": ticket, "operator": operator,
                 "started": _utc(), "finished": None, "returncode": None, "summary": None,
+                **({"site": self.site} if self.site else {}),
             }
             return self._launch(scan_dir, cmd, meta)
 

@@ -447,6 +447,11 @@ def create_app(
         return send_file(path, mimetype="application/x-ndjson", as_attachment=True, download_name="audit.jsonl")
 
     # ---------------------------------------------------------- fix tracking
+    def site_prefix() -> str:
+        from sites import slug
+        s = slug(site_name)
+        return f"{s}-" if s else ""
+
     def all_scans_dir():
         return scans_dir or (str(scan_manager.output_dir) if scan_manager else None)
 
@@ -798,7 +803,7 @@ def create_app(
             writer.writerow([csv_cell(v) for v in row])
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d")
         return Response("\ufeff" + buf.getvalue(), mimetype="text/csv",
-                        headers={"Content-Disposition": f'attachment; filename="{name}-{stamp}.csv"'})
+                        headers={"Content-Disposition": f'attachment; filename="{site_prefix()}{name}-{stamp}.csv"'})
 
     @app.get("/api/export/devices.csv")
     def api_export_devices():
@@ -1013,6 +1018,7 @@ def build_scan_manager():
         cve_cache=os.environ.get("SCAN_CVE_CACHE", "/var/lib/ics-console/cve_cache.json"),
         ports=os.environ.get("SCAN_PORTS"),
         max_seconds=float(os.environ.get("SCAN_MAX_SECONDS", "0")),
+        site=os.environ.get("SITE_NAME", ""),
     )
 
 
@@ -1055,6 +1061,18 @@ def main(argv: list[str]) -> int:
         return 2
     if allow_no_auth:
         print("WARNING: console login disabled (lab mode). Never use this on a real network.", file=sys.stderr)
+
+    # Multi-site: refuse to open another site's data folder (see sites.py).
+    from sites import SiteMismatch, claim
+    site_id = os.environ.get("SITE_ID", "")
+    try:
+        for folder in (os.environ.get("SCAN_OUTPUT_DIR") if os.environ.get("SCAN_ENABLED") == "1" else None,
+                       os.environ.get("ANALYST_MEMORY_DIR")):
+            if folder and (site_id or Path(folder).exists()):
+                claim(folder, site_id, os.environ.get("SITE_NAME", ""))
+    except SiteMismatch as exc:
+        print(f"Refusing to start: {exc}", file=sys.stderr)
+        return 2
 
     try:
         scan_manager = build_scan_manager()
