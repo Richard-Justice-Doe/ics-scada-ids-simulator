@@ -135,7 +135,7 @@ def review_next_scan(scans_dir: str, reviews_out: str, client: OllamaClient | No
     log.info("Reviewing scan %s (%s): %d devices, %d findings", scan_id, todo["meta"].get("scope"),
              len(devices), len(todo["findings"]))
     progress = compare_scans(todo, previous_scan(scans, todo))
-    known = site_knowledge(SiteMemory(memory_dir) if memory_dir else None, progress, devices)
+    known = site_knowledge(SiteMemory(memory_dir) if memory_dir else None, progress, devices, scans)
     if progress:
         log.info("Scan %s vs %s: %d fixed, %d new, %d still open", scan_id, progress["compared_with"],
                  progress["fixed_count"], progress["new_count"], progress["still_open"])

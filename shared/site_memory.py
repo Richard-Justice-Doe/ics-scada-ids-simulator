@@ -18,6 +18,7 @@ from pathlib import Path
 MAX_NOTE_CHARS = 500
 MAX_STORED = 2000          # notes or feedback records; beyond this, ask the user to prune
 VERDICTS = ("helpful", "wrong")
+FIX_STATUSES = ("fixed", "accepted", "open")
 
 _lock = threading.Lock()
 
@@ -123,6 +124,43 @@ class SiteMemory:
 
     def review_requests(self) -> list[dict]:
         return _read_jsonl(self.dir / "review_requests.jsonl")
+
+    # ----------------------------------------------------------- fix tracking
+    # Engineers mark a scan finding "fixed" or "accepted risk" (or reopen it). Later scans check the
+    # "fixed" claims (shared/fix_status.py); the analyst learns which fixes this site really carries out.
+    def fix_marks(self) -> dict[str, dict]:
+        """Latest mark per finding key ("host|port|title"). Reopened findings are left out."""
+        latest: dict[str, dict] = {}
+        for rec in _read_jsonl(self.dir / "fixes.jsonl"):
+            if rec.get("key"):
+                latest[str(rec["key"])] = rec
+        return {k: v for k, v in latest.items() if v.get("status") in ("fixed", "accepted")}
+
+    def mark_finding(self, *, host: str, port, title: str, status: str, note: str, author: str,
+                     scan_id: str = "", severity: str = "") -> dict:
+        if status not in FIX_STATUSES:
+            raise MemoryError_("Status must be fixed, accepted or open.")
+        try:
+            host = str(ipaddress.ip_address(str(host or "").strip()))
+        except ValueError as exc:
+            raise MemoryError_("The finding has no valid device address.") from exc
+        try:
+            port = int(port) if port not in (None, "") else None
+        except (TypeError, ValueError) as exc:
+            raise MemoryError_("The finding's port is not a number.") from exc
+        title = _clean(title, 400)
+        if not title:
+            raise MemoryError_("The finding has no title.")
+        note = _clean(note, MAX_NOTE_CHARS)
+        if status == "accepted" and not note:
+            raise MemoryError_("Say why the risk is accepted (for example: isolated test bench, replaced in March).")
+        if len(_read_jsonl(self.dir / "fixes.jsonl")) >= MAX_STORED * 5:
+            raise MemoryError_("Fix tracking store is full.")
+        record = {"id": secrets.token_hex(6), "key": f"{host}|{port}|{title}", "host": host, "port": port,
+                  "title": title, "severity": _clean(severity, 10), "status": status, "note": note,
+                  "scan_id": _clean(scan_id, 40), "author": _clean(author, 64), "created": _now()}
+        _append(self.dir / "fixes.jsonl", record)
+        return record
 
     # -------------------------------------------------------------- feedback
     def feedback(self) -> list[dict]:

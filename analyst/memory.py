@@ -16,15 +16,18 @@ Notes and feedback are stored by shared/site_memory.py (written from the console
 from __future__ import annotations
 
 try:  # the analyst image and the tests put shared/ on sys.path
+    from fix_status import fix_status
     from site_memory import SiteMemory
 except ImportError:  # pragma: no cover - repo-root imports
+    from shared.fix_status import fix_status
     from shared.site_memory import SiteMemory
 
-__all__ = ["SiteMemory", "compare_scans", "finding_key", "previous_scan", "site_knowledge"]
+__all__ = ["SiteMemory", "compare_scans", "finding_key", "fix_knowledge", "previous_scan", "site_knowledge"]
 
 MAX_NOTES = 30
 MAX_FEEDBACK = 20
 MAX_LISTED_CHANGES = 15
+MAX_FIXES = 15
 
 
 def finding_key(f: dict) -> str:
@@ -81,7 +84,31 @@ def compare_scans(current: dict, previous: dict | None) -> dict | None:
     }
 
 
-def site_knowledge(memory: SiteMemory | None, progress: dict | None, devices: list[dict]) -> dict:
+def fix_knowledge(memory: SiteMemory | None, scans: list[dict] | None) -> dict:
+    """What fix tracking taught about this site: verified fixes, fixes that did not work, accepted risks."""
+    if memory is None:
+        return {}
+    entries = fix_status(memory.fix_marks(), scans or [])
+
+    def line(e):
+        return f"{e['host']}" + (f":{e['port']}" if e.get("port") is not None else "") + f" {e['title']}"
+
+    out: dict = {}
+    verified = [line(e) for e in entries if e["state"] == "verified"][:MAX_FIXES]
+    failed = [line(e) + (f" (engineer said: {e['note']})" if e.get("note") else "")
+              for e in entries if e["state"] == "not_fixed"][:MAX_FIXES]
+    accepted = [line(e) + f" (reason: {e.get('note')})" for e in entries if e["state"] == "accepted"][:MAX_FIXES]
+    if verified:
+        out["fixes_verified"] = verified
+    if failed:
+        out["fixes_that_did_not_work"] = failed
+    if accepted:
+        out["accepted_risks"] = accepted
+    return out
+
+
+def site_knowledge(memory: SiteMemory | None, progress: dict | None, devices: list[dict],
+                   scans: list[dict] | None = None) -> dict:
     """The compact context handed to the model with each review."""
     known: dict = {}
     if memory is not None:
@@ -96,6 +123,7 @@ def site_knowledge(memory: SiteMemory | None, progress: dict | None, devices: li
             known["advice_marked_wrong"] = wrong
         if helpful:
             known["advice_marked_helpful"] = helpful
+    known.update(fix_knowledge(memory, scans))
     if progress:
         known["since_last_scan"] = {k: progress[k] for k in
                                     ("fixed_count", "new_count", "still_open", "new_devices", "missing_devices")}

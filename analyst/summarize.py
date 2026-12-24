@@ -17,6 +17,7 @@ Uses only the standard library, so the analyst container needs no packages.
 from __future__ import annotations
 
 import json
+import os
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
@@ -26,6 +27,10 @@ from analyst.correlate import Incident
 
 DEFAULT_OLLAMA_URL = "http://localhost:11434"
 DEFAULT_TIMEOUT = 180.0
+# Every call uses the same context size: Ollama reloads the model whenever it changes, which costs
+# seconds, and throws away the cached reading of the network data. keep_alive keeps it in memory.
+NUM_CTX = int(os.environ.get("OLLAMA_NUM_CTX", "8192"))
+KEEP_ALIVE = os.environ.get("OLLAMA_KEEP_ALIVE", "30m")
 
 MAX_SAMPLE_ALERTS = 12
 MAX_DETAIL_CHARS = 240
@@ -215,6 +220,16 @@ def ollama_ready(url: str, model: str, timeout: float = 2.0) -> tuple[bool, str]
     return False, f"model {model} is not installed (ollama pull {model})"
 
 
+def _timing(obj: dict) -> dict:
+    """Seconds spent loading the model, reading the prompt and writing the answer."""
+    ns = 1e9
+    out = {"load_s": (obj.get("load_duration") or 0) / ns,
+           "read_tokens": obj.get("prompt_eval_count") or 0, "read_s": (obj.get("prompt_eval_duration") or 0) / ns,
+           "wrote_tokens": obj.get("eval_count") or 0, "write_s": (obj.get("eval_duration") or 0) / ns,
+           "stopped": obj.get("done_reason")}
+    return {k: (round(v, 2) if isinstance(v, float) else v) for k, v in out.items()}
+
+
 class OllamaError(Exception):
     pass
 
@@ -234,7 +249,7 @@ class OllamaClient:
 
     def chat(self, messages: list[dict], schema: dict) -> str:
         payload = {"model": self.model, "messages": messages, "format": schema, "stream": False,
-                   "think": False, "options": {"temperature": 0.2}}
+                   "think": False, "keep_alive": KEEP_ALIVE, "options": {"temperature": 0.2, "num_ctx": NUM_CTX}}
         try:
             raw = self._send(payload)
         except OllamaError as exc:
@@ -251,10 +266,32 @@ class OllamaClient:
             raise OllamaError("unexpected reply from Ollama")
         return content
 
-    def stream(self, messages: list[dict], *, temperature: float = 0.3, num_ctx: int = 8192):
-        """Yield the reply text piece by piece as the model writes it (free text, no schema)."""
+    def prefill(self, messages: list[dict]) -> dict:
+        """Have the model read `messages` now (one output token) so a later call that starts with the
+        same messages only reads what is new. Returns Ollama's timing figures."""
+        payload = {"model": self.model, "messages": messages, "stream": False, "think": False,
+                   "keep_alive": KEEP_ALIVE, "options": {"num_ctx": NUM_CTX, "num_predict": 1}}
+        try:
+            raw = self._send(payload)
+        except OllamaError as exc:
+            if "think" not in str(exc).lower():
+                raise
+            payload.pop("think")
+            raw = self._send(payload)
+        try:
+            return _timing(json.loads(raw))
+        except (json.JSONDecodeError, TypeError):
+            return {}
+
+    def stream(self, messages: list[dict], *, temperature: float = 0.3, max_tokens: int = 400):
+        """Yield the reply text piece by piece as the model writes it (free text, no schema).
+
+        Ollama's timing figures for the call are left in `self.last_timing` when it finishes.
+        """
+        self.last_timing = {}
         payload = {"model": self.model, "messages": messages, "stream": True, "think": False,
-                   "options": {"temperature": temperature, "num_ctx": num_ctx}}
+                   "keep_alive": KEEP_ALIVE,
+                   "options": {"temperature": temperature, "num_ctx": NUM_CTX, "num_predict": max_tokens}}
         lines = self._lines(payload)
         try:
             first = next(lines, None)
@@ -282,6 +319,7 @@ class OllamaClient:
             if isinstance(piece, str) and piece:
                 yield piece
             if obj.get("done"):
+                self.last_timing = _timing(obj)
                 return
 
     def _lines(self, payload: dict):

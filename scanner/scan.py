@@ -28,6 +28,9 @@ from pathlib import Path
 from scanner import cve_feed
 from scanner.assess import assess, describe
 from scanner.discover import PROFILES, discover
+from scanner.fingerprint import mac_vendor
+from scanner.live import LiveBoard
+from scanner.targets import TARGET_NAMES, TARGETS, host_evidence, match, ports_for
 from scanner.findings import render_console, render_markdown, utc_now, write_json, write_jsonl
 from scanner.inventory import InventoryError, load_inventory
 from shared.scope import ScopeError, resolve_scope
@@ -60,6 +63,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                    help="standard: ~50 common industrial + IT services; thorough: ~130 services, also on "
                         "firewalled devices; all: every TCP port 1-65535 on every device found.")
     p.add_argument("--ports", help="Comma-separated ports to check instead of the profile's list.")
+    p.add_argument("--target", choices=TARGET_NAMES, default="all",
+                   help="Custom search: report only this kind of device (servers, access_points, network, "
+                        "controllers, cameras, printers, workstations). Every address is still swept.")
+    p.add_argument("--live-json", help="Write a live snapshot of what has been found so far (for the console).")
     p.add_argument("--timeout", type=float, default=1.5, help="Per-connection timeout (s).")
     p.add_argument("--workers", type=int, default=512, help="Max connections in flight overall.")
     p.add_argument("--per-host", type=int, default=64,
@@ -144,25 +151,51 @@ def main(argv: list[str] | None = None) -> int:
         logging.info("CVE cache %s: %d CVEs, %d KEV entries (generated %s)", args.cve_cache,
                      len(cache.get("cves", [])), len(cache.get("kev", {})), cache.get("generated"))
 
+    if ports is None and args.target != "all":
+        ports = ports_for(args.target, PROFILES[args.profile], args.profile)
+
     operator = _operator(args.operator)
     meta = {"ticket": args.ticket.strip(), "operator": operator}
+    if args.target != "all":
+        meta["target"] = TARGETS[args.target]["label"]
     logging.info("Authorized scope: %s (%d addresses) | ticket %s | operator %s",
                  scope, scope.size(), meta["ticket"], operator)
     _audit(args.audit_log, {"event": "scan_start", **meta, "scope": str(scope), "profile": args.profile,
                             "ports": ports or (PROFILES[args.profile] if args.profile != "all" else "1-65535"),
-                            "modbus_probe": not args.no_modbus_probe})
+                            "target": args.target, "modbus_probe": not args.no_modbus_probe})
     started = time.monotonic()
     if not cache:
         logging.info("No vulnerability database loaded: using built-in checks only "
                      "(run `python -m scanner.cve_feed update --common --oui` for full CVE matching).")
 
-    hosts = discover(scope, ports=ports, timeout=args.timeout, workers=args.workers,
-                     per_host=args.per_host, probe_modbus_devices=not args.no_modbus_probe,
-                     skip_silent=not args.probe_silent, profile=args.profile)
+    oui = (cache or {}).get("oui")
+    if args.target != "all":
+        logging.info("Custom search: %s (%d ports per device)", TARGETS[args.target]["label"], len(ports))
+    board = LiveBoard(args.live_json, target=args.target, oui=oui) if args.live_json else None
+    try:
+        hosts = discover(scope, ports=ports, timeout=args.timeout, workers=args.workers,
+                         per_host=args.per_host, probe_modbus_devices=not args.no_modbus_probe,
+                         skip_silent=not args.probe_silent, profile=args.profile, board=board)
+    finally:
+        if board:
+            board.close()
     logging.info("Discovery complete: %d device(s) found", len(hosts))
+
+    reasons = {}
+    if args.target != "all":
+        for host in hosts:
+            why = match(args.target, host_evidence(host, mac_vendor(host.mac, oui)))
+            if why:
+                reasons[host.ip] = why
+        logging.info("Custom search: %d of %d device(s) look like %s", len(reasons), len(hosts),
+                     TARGETS[args.target]["label"].lower())
+        hosts = [h for h in hosts if h.ip in reasons]
 
     findings = assess(hosts, cve_cache=cache, inventory=inventory)
     devices = describe(hosts, findings, cve_cache=cache, inventory=inventory)
+    for d in devices:
+        if d["ip"] in reasons:
+            d["match_reason"] = reasons[d["ip"]]
     print(render_console(findings, str(scope), meta))
 
     write_jsonl(findings, args.jsonl)

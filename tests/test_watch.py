@@ -1,0 +1,261 @@
+"""Scheduled scans with change alerts, and fix tracking verified by later scans."""
+import json
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+from analyst.memory import site_knowledge
+from app import create_app
+from scan_runner import ScanError
+from scheduler import GRACE, Scheduler, ScheduleError, change_text, compare, next_run
+from shared.fix_status import fix_status, summary
+from shared.scope import Scope
+from shared.site_memory import MemoryError_, SiteMemory
+
+TZ = timezone(timedelta(hours=1))
+PLC, PC, NEW = "10.0.0.10", "10.0.0.20", "10.0.0.99"
+
+
+def finding(host, port, title, sev="HIGH"):
+    return {"host": host, "port": port, "title": title, "severity": sev}
+
+
+def scan(sid, finished, devices, findings, kind="scan", **meta):
+    return {"meta": {"id": sid, "finished": finished, "kind": kind, "status": "done", **meta},
+            "devices": [{"ip": ip} for ip in devices], "findings": findings}
+
+
+# ---------------------------------------------------------------- fix tracking
+def test_mark_finding_validation_and_reopen(tmp_path):
+    mem = SiteMemory(str(tmp_path))
+    with pytest.raises(MemoryError_):
+        mem.mark_finding(host="nope", port=502, title="x", status="fixed", note="", author="a")
+    with pytest.raises(MemoryError_, match="why"):
+        mem.mark_finding(host=PLC, port=502, title="Modbus open", status="accepted", note="", author="a")
+    with pytest.raises(MemoryError_):
+        mem.mark_finding(host=PLC, port=502, title="Modbus open", status="gone", note="", author="a")
+    mem.mark_finding(host=PLC, port="502", title="Modbus open", status="fixed", note="firewall rule", author="a")
+    assert list(mem.fix_marks()) == [f"{PLC}|502|Modbus open"]
+    mem.mark_finding(host=PLC, port=502, title="Modbus open", status="open", note="", author="a")
+    assert mem.fix_marks() == {}
+
+
+def test_fix_status_states(tmp_path):
+    mem = SiteMemory(str(tmp_path))
+    for host, port, title, status in [(PLC, 502, "Modbus open", "fixed"), (PC, 445, "SMB open", "fixed"),
+                                      (PC, 3389, "RDP open", "fixed"), (PC, None, "Old OS", "accepted"),
+                                      (NEW, 22, "SSH weak", "fixed")]:
+        mem.mark_finding(host=host, port=port, title=title, status=status, note="note", author="a")
+    marks = mem.fix_marks()
+    later = "2999-01-01T00:00:00Z"
+    scans = [
+        scan("s3", later, [PLC, PC], [finding(PC, 445, "SMB open")]),
+        scan("s2", later, [NEW], [], kind="capture"),        # captures never verify
+        scan("s1", "2000-01-01T00:00:00Z", [PLC, PC], []),   # older than the marks
+    ]
+    states = {e["title"]: e["state"] for e in fix_status(marks, scans)}
+    assert states == {"Modbus open": "verified", "SMB open": "not_fixed", "RDP open": "verified",
+                      "Old OS": "accepted", "SSH weak": "pending"}
+    assert summary(fix_status(marks, scans)) == {"pending": 1, "verified": 2, "not_fixed": 1, "accepted": 1}
+
+
+def test_fix_not_verified_by_a_search_that_skipped_the_port(tmp_path):
+    mem = SiteMemory(str(tmp_path))
+    mem.mark_finding(host=PC, port=3389, title="RDP open", status="fixed", note="", author="a")
+    printers = scan("s1", "2999-01-01T00:00:00Z", [PC], [], profile="standard", target="printers")
+    assert fix_status(mem.fix_marks(), [printers])[0]["state"] == "pending"
+    everything = scan("s2", "2999-01-01T00:00:00Z", [PC], [], profile="standard", target="all")
+    assert fix_status(mem.fix_marks(), [everything])[0]["state"] == "verified"
+
+
+def test_ai_learns_from_fix_outcomes(tmp_path):
+    mem = SiteMemory(str(tmp_path))
+    mem.mark_finding(host=PLC, port=502, title="Modbus open", status="fixed", note="ACL on switch", author="a")
+    mem.mark_finding(host=PC, port=445, title="SMB open", status="fixed", note="", author="a")
+    mem.mark_finding(host=PC, port=None, title="Old OS", status="accepted", note="air-gapped test bench", author="a")
+    scans = [scan("s9", "2999-01-01T00:00:00Z", [PLC, PC], [finding(PC, 445, "SMB open")])]
+    known = site_knowledge(mem, None, [], scans)
+    assert known["fixes_verified"] == [f"{PLC}:502 Modbus open"]
+    assert known["fixes_that_did_not_work"] == [f"{PC}:445 SMB open"]
+    assert known["accepted_risks"] == [f"{PC} Old OS (reason: air-gapped test bench)"]
+
+
+# ------------------------------------------------------------------ scheduler
+class FakeManager:
+    def __init__(self, root: Path):
+        self.output_dir = root
+        root.mkdir(parents=True, exist_ok=True)
+        self.started = []
+        self.state = "idle"
+        self.n = 0
+
+    def validate(self, scope_text, ticket, authorized):
+        if not authorized:
+            raise ScanError("Tick the box to confirm you are authorized.")
+        if not ticket:
+            raise ScanError("Enter the approval / ticket number.")
+        return Scope.parse(scope_text)
+
+    def status(self):
+        return {"status": self.state}
+
+    def start(self, **kw):
+        self.n += 1
+        sid = f"2026122{self.n}T020000Z-00000{self.n}"
+        (self.output_dir / sid).mkdir()
+        meta = {"id": sid, "status": "running", **(kw.get("extra_meta") or {})}
+        (self.output_dir / sid / "meta.json").write_text(json.dumps(meta))
+        self.started.append(kw)
+        return meta
+
+    def finish(self, sid, devices, findings, status="done"):
+        d = self.output_dir / sid
+        meta = json.loads((d / "meta.json").read_text())
+        meta["status"] = status
+        (d / "meta.json").write_text(json.dumps(meta))
+        (d / "devices.json").write_text(json.dumps(devices))
+        (d / "findings.jsonl").write_text("".join(json.dumps(f) + "\n" for f in findings))
+
+
+class Clock:
+    def __init__(self, t):
+        self.t = t
+
+    def __call__(self):
+        return self.t
+
+
+BODY = {"name": "Nightly", "every": "daily", "at": "02:30", "until": "2027-03-01", "scope": "10.0.0.0/24",
+        "ticket": "CHG-9", "authorized": True, "target": "controllers", "profile": "standard"}
+
+
+def make(tmp_path, t=datetime(2026, 12, 24, 1, 0, tzinfo=TZ)):
+    clock = Clock(t)
+    mgr = FakeManager(tmp_path / "scans")
+    return Scheduler(mgr, clock=clock), mgr, clock
+
+
+def test_next_run():
+    t = datetime(2026, 12, 24, 10, 15, tzinfo=TZ)  # a Thursday
+    assert next_run({"every": "daily", "at": "02:30"}, t) == datetime(2026, 12, 25, 2, 30, tzinfo=TZ)
+    assert next_run({"every": "daily", "at": "11:00"}, t) == datetime(2026, 12, 24, 11, 0, tzinfo=TZ)
+    assert next_run({"every": "hourly", "at": "00:05"}, t) == datetime(2026, 12, 24, 11, 5, tzinfo=TZ)
+    assert next_run({"every": "weekly", "at": "03:00", "weekday": 0}, t) == datetime(2026, 12, 28, 3, 0, tzinfo=TZ)
+    assert next_run({"every": "weekly", "at": "11:00", "weekday": 3}, t) == datetime(2026, 12, 24, 11, 0, tzinfo=TZ)
+
+
+@pytest.mark.parametrize("change,message", [
+    ({"authorized": False}, "authorized"),
+    ({"ticket": ""}, "ticket"),
+    ({"until": "2026-01-01"}, "past"),
+    ({"until": "2028-06-01"}, "at most"),
+    ({"every": "hourly", "profile": "all"}, "too heavy"),
+    ({"at": "25:00"}, "HH:MM"),
+    ({"name": " "}, "name"),
+    ({"target": "toasters"}, "what to look for"),
+])
+def test_create_validation(tmp_path, change, message):
+    sched, _, _ = make(tmp_path)
+    with pytest.raises(ScheduleError, match=message):
+        sched.create({**BODY, **change}, "alice")
+
+
+def test_runs_when_due_compares_and_alerts(tmp_path):
+    sched, mgr, clock = make(tmp_path)
+    s = sched.create(BODY, "alice")
+    assert s["next_run"].startswith("2026-12-24T02:30")
+    sched.tick()
+    assert mgr.started == []                      # not due yet
+
+    clock.t = datetime(2026, 12, 24, 2, 31, tzinfo=TZ)
+    mgr.state = "running"
+    sched.tick()
+    assert mgr.started == []                      # another scan is running: wait
+    mgr.state = "idle"
+    sched.tick()
+    assert len(mgr.started) == 1
+    kw = mgr.started[0]
+    assert kw["target"] == "controllers" and kw["authorized"] is True and kw["ticket"] == "CHG-9"
+    assert "schedule: Nightly" in kw["operator"] and kw["extra_meta"]["schedule_id"] == s["id"]
+    first = sched.schedules()[0]
+    assert first["next_run"].startswith("2026-12-25T02:30")
+
+    mgr.finish(first["last_scan_id"], [{"ip": PLC, "open_ports": [502]}], [finding(PLC, 502, "Modbus open")])
+    sched.tick()
+    assert sched.changes()[0]["first_run"] is True
+
+    clock.t = datetime(2026, 12, 25, 2, 31, tzinfo=TZ)
+    sched.tick()
+    second = sched.schedules()[0]["last_scan_id"]
+    mgr.finish(second, [{"ip": PLC, "open_ports": [502, 80]}, {"ip": NEW, "type": "Camera", "open_ports": [554]}],
+               [finding(PLC, 80, "Web admin without login")])
+    sched.tick()
+    change = sched.changes()[0]
+    assert [d["ip"] for d in change["new_devices"]] == [NEW]
+    assert change["new_ports"] == [{"ip": PLC, "ports": [80]}]
+    assert [f["title"] for f in change["new_problems"]] == ["Web admin without login"]
+    assert [f["title"] for f in change["fixed_problems"]] == ["Modbus open"]
+    assert change["change_count"] == 4 and "1 new device(s)" in change_text(change)
+    assert sched.schedules()[0]["last_change_count"] == 4
+
+
+def test_missed_runs_are_skipped_not_caught_up(tmp_path):
+    sched, mgr, clock = make(tmp_path)
+    sched.create(BODY, "alice")
+    clock.t = datetime(2026, 12, 24, 2, 30, tzinfo=TZ) + GRACE + timedelta(minutes=1)
+    sched.tick()
+    assert mgr.started == []
+    assert sched.changes()[0]["skipped"] is True
+    assert sched.schedules()[0]["next_run"].startswith("2026-12-25T02:30")
+
+
+def test_schedule_stops_when_authorization_ends(tmp_path):
+    sched, mgr, clock = make(tmp_path)
+    s = sched.create({**BODY, "until": "2026-12-24"}, "alice")
+    clock.t = datetime(2026, 12, 25, 2, 31, tzinfo=TZ)
+    sched.tick()
+    assert mgr.started == []
+    after = sched.schedules()[0]
+    assert after["enabled"] is False and after["expired"] and "Authorization ended" in after["last_error"]
+    with pytest.raises(ScheduleError, match="ended"):
+        sched.set_enabled(s["id"], True, "alice")
+    with pytest.raises(ScheduleError, match="ended"):
+        sched.run_now(s["id"], "alice")
+    audit = (mgr.output_dir / "audit.jsonl").read_text()
+    assert "schedule_created" in audit and "schedule_expired" in audit
+
+
+def test_compare_first_run(tmp_path):
+    d = tmp_path / "x"
+    d.mkdir()
+    (d / "devices.json").write_text(json.dumps([{"ip": PLC}]))
+    rec = compare(d, None)
+    assert rec["first_run"] and rec["devices"] == 1 and rec["change_count"] == 0
+
+
+# ------------------------------------------------------------------ endpoints
+def post(c, url, body=None):
+    import re
+    html = c.get("/").get_data(as_text=True)
+    token = re.search(r'name="csrf-token" content="([^"]+)"', html).group(1)
+    return c.post(url, json=body or {}, headers={"X-CSRF-Token": token})
+
+
+def test_endpoints(tmp_path):
+    sched, mgr, _ = make(tmp_path)
+    c = create_app(["/nonexistent"], allow_no_auth=True, memory_dir=str(tmp_path / "mem"),
+                   scans_dir=str(mgr.output_dir), scheduler=sched).test_client()
+    assert post(c, "/api/schedules", {**BODY, "authorized": False}).status_code == 400
+    created = post(c, "/api/schedules", BODY).get_json()
+    assert c.get("/api/schedules").get_json()["schedules"][0]["id"] == created["id"]
+    assert post(c, f"/api/schedules/{created['id']}/pause").get_json()["enabled"] is False
+    assert post(c, f"/api/schedules/{created['id']}/run").status_code == 202
+    assert post(c, f"/api/schedules/{created['id']}/explode").status_code == 404
+    assert post(c, f"/api/schedules/{created['id']}/delete").status_code == 200
+    assert c.get("/api/schedules").get_json()["schedules"] == []
+
+    assert post(c, "/api/fixes", {"host": PLC, "port": 502, "title": "Modbus open", "status": "fixed"}).status_code == 201
+    data = c.get("/api/fixes").get_json()
+    assert data["fixes"][0]["state"] == "pending" and data["summary"]["pending"] == 1
+    assert post(c, "/api/fixes", {"host": PLC, "port": 502, "title": "x", "status": "accepted"}).status_code == 400

@@ -193,6 +193,20 @@
           <a class="button secondary" id="training-link" href="/api/ai/training-data" download>Download training data (JSONL)</a>
           <p class="hint">It contains your network data: keep it private.</p>
         </div>
+        <div class="card" id="reports-card" hidden>
+          <h2>Security report</h2>
+          <p class="muted">A report for managers: the state of the network, what changed, how fixing is going and what to do next.
+            The figures come from your data; the AI writes only the summary, and it is checked against the figures.</p>
+          <div class="report-form">
+            <label>Period
+              <select id="report-days"><option value="7">Last 7 days</option><option value="14">Last 14 days</option>
+                <option value="30">Last 30 days</option><option value="90">Last 90 days</option></select></label>
+            <button type="button" class="primary" id="report-btn">Write report</button>
+            <span class="field-help" id="report-status"></span>
+          </div>
+          <p class="form-error" id="report-error" role="alert" hidden></p>
+          <div id="report-list"></div>
+        </div>
       </div>
     </section>
 
@@ -223,8 +237,14 @@
               <span class="field-help">The change or approval record for this scan. It is saved with the results.</span>
             </label>
 
+            <label class="field">
+              <span class="field-label">3. What to look for?</span>
+              <select id="target"><option value="all">Every device</option></select>
+              <span class="field-help" id="target-help">Everything that answers on the network.</span>
+            </label>
+
             <fieldset class="field">
-              <legend class="field-label">3. How thorough?</legend>
+              <legend class="field-label">4. How thorough?</legend>
               <label class="check"><input type="radio" name="profile" value="all" checked>
                 <span><strong>All ports</strong>: finds every device, then checks every TCP port (1 to 65535) on each and names what it finds. A few minutes per network.</span></label>
               <label class="check"><input type="radio" name="profile" value="standard">
@@ -234,7 +254,7 @@
             </fieldset>
 
             <fieldset class="field">
-              <legend class="field-label">4. Options</legend>
+              <legend class="field-label">5. Options</legend>
               <label class="check"><input type="checkbox" id="gentle" checked>
                 <span><strong>Gentle mode</strong> (recommended for live plants): fewer connections to each device at once.</span></label>
               <label class="check"><input type="checkbox" id="probe" checked>
@@ -250,6 +270,7 @@
               Scan now
             </button>
             <p class="field-help" id="btn-help">Fill in steps 1 and 2 and tick the confirmation box to enable the button.</p>
+            <button type="button" id="schedule-btn" class="secondary" disabled>Repeat this scan on a schedule…</button>
           </form>
 
           <div class="card" id="scan-status-card">
@@ -268,6 +289,16 @@
               </div>
               <div class="progress" id="progress"><div class="bar"></div></div>
               <dl class="kv" id="run-kv"></dl>
+              <div id="live-wrap" hidden>
+                <h3 class="live-title"><span class="live-dot" aria-hidden="true"></span> Live: found so far</h3>
+                <p class="field-help" id="live-caption"></p>
+                <div class="table-wrap live-table">
+                  <table class="history">
+                    <thead><tr><th>IP address</th><th>Name / maker</th><th>Open ports</th><th>Looks like</th></tr></thead>
+                    <tbody id="live-body"></tbody>
+                  </table>
+                </div>
+              </div>
               <details><summary>Show scanner output</summary><pre id="run-log" class="log"></pre></details>
               <button type="button" id="cancel-btn" class="danger">Stop scan</button>
             </div>
@@ -321,6 +352,20 @@
             </ul>
           </details>
         </form>
+
+        <div class="card" id="watch-card" hidden>
+          <h2>Watch the network</h2>
+          <p class="muted">Scheduled scans run by themselves and tell you what changed since the last run: new or missing
+            devices, newly opened ports, new and fixed problems. Set one up with <strong>Repeat this scan on a schedule</strong>.</p>
+          <div id="schedule-list"></div>
+          <h3>Recent changes</h3>
+          <div id="change-list"><p class="muted">No scheduled runs yet.</p></div>
+          <h3>Fix tracking</h3>
+          <p class="field-help">Mark problems <strong>fixed</strong> or <strong>accepted risk</strong> on a device in the scan results.
+            The next scan checks every "fixed" claim, and the AI learns which fixes work here.</p>
+          <div id="fix-summary"></div>
+          <div id="fix-list"></div>
+        </div>
 
         <div class="card" id="results-card" hidden>
           <div class="results-head">
@@ -390,6 +435,30 @@
     <div class="dialog-actions">
       <button type="button" class="secondary" id="confirm-no">Cancel</button>
       <button type="button" class="primary" id="confirm-yes">Yes, start scan</button>
+    </div>
+  </dialog>
+
+  <dialog id="schedule-dialog" aria-labelledby="schedule-title">
+    <h2 id="schedule-title">Repeat this scan on a schedule</h2>
+    <p class="muted">Uses the scan settings from the form: <span id="schedule-what"></span></p>
+    <label class="field"><span class="field-label">Name</span>
+      <input id="sched-name" maxlength="60" placeholder="e.g. Nightly controller check"></label>
+    <div class="sched-grid">
+      <label class="field"><span class="field-label">How often</span>
+        <select id="sched-every"><option value="daily">Every day</option><option value="weekly">Every week</option><option value="hourly">Every hour</option></select></label>
+      <label class="field" id="sched-weekday-wrap" hidden><span class="field-label">Day</span>
+        <select id="sched-weekday"><option value="0">Monday</option><option value="1">Tuesday</option><option value="2">Wednesday</option><option value="3">Thursday</option><option value="4">Friday</option><option value="5">Saturday</option><option value="6">Sunday</option></select></label>
+      <label class="field"><span class="field-label" id="sched-at-label">Time</span>
+        <input id="sched-at" type="time" value="02:30"></label>
+    </div>
+    <label class="field"><span class="field-label">Authorization ends on</span>
+      <input id="sched-until" type="date">
+      <span class="field-help">Your approval for ticket <span id="sched-ticket"></span> must cover every run until this date. The schedule stops by itself afterwards (at most one year).</span></label>
+    <p class="field-help">Pick a quiet time for the plant. A run missed while this console is off is skipped, not caught up later.</p>
+    <p class="form-error" id="schedule-error" role="alert" hidden></p>
+    <div class="dialog-actions">
+      <button type="button" class="secondary" id="schedule-no">Cancel</button>
+      <button type="button" class="primary" id="schedule-yes">Save schedule</button>
     </div>
   </dialog>
 

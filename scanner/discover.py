@@ -954,7 +954,7 @@ def _is_local(ip: str, networks) -> bool:
 
 
 def find_devices(targets: list[str], *, timeout: float, parallel: int,
-                 networks=None, own=None) -> tuple[dict[str, list[str]], dict[str, str]]:
+                 networks=None, own=None, on_found=None) -> tuple[dict[str, list[str]], dict[str, str]]:
     """Phase 1. Returns ({ip: reasons found}, {ip: mac})."""
     networks = local_networks() if networks is None else networks
     own = local_addresses() if own is None else own
@@ -967,6 +967,8 @@ def find_devices(targets: list[str], *, timeout: float, parallel: int,
         reasons = alive.setdefault(ip, [])
         if reason not in reasons:
             reasons.append(reason)
+        if on_found and len(reasons) == 1:
+            on_found(ip)
 
     for ip in targets:
         if ip in own:
@@ -1005,7 +1007,7 @@ def find_devices(targets: list[str], *, timeout: float, parallel: int,
 
 
 def scan_ports(ips: list[str], ports: list[int], *, timeout: float, parallel: int, per_host: int,
-               skip_firewalled: bool) -> dict[str, Host]:
+               skip_firewalled: bool, on_open=None) -> dict[str, Host]:
     """Phase 2a: which ports are open on each device."""
     hosts = {ip: Host(ip=ip) for ip in ips}
     if not ips or not ports:
@@ -1023,6 +1025,8 @@ def scan_ports(ips: list[str], ports: list[int], *, timeout: float, parallel: in
             host.answered = True
             host.open_ports[port] = service_name(port)
             log.info("%s: port %d open (%s)", ip, port, host.open_ports[port])
+            if on_open:
+                on_open(ip, port, host.open_ports[port])
         elif state == "closed":
             host.answered = True
         progress.add(1)
@@ -1078,8 +1082,12 @@ def discover(
     probe_modbus_devices: bool = True,
     skip_silent: bool = True,
     profile: str = "standard",
+    board=None,
 ) -> list[Host]:
-    """Find every device in scope, its open ports, services and names. Returns all live devices."""
+    """Find every device in scope, its open ports, services and names. Returns all live devices.
+
+    `board`: optional scanner.live.LiveBoard, told about each device and open port as they are found.
+    """
     if profile not in PROFILES:
         raise ValueError(f"profile must be one of {sorted(PROFILES)}")
     targets = [str(ip) for ip in scope.hosts() if scope.contains(ip)]
@@ -1091,10 +1099,15 @@ def discover(
     sweep_started = time.monotonic()
     if skip_silent:
         log.info("Stage: Finding devices (%d addresses)", len(targets))
-        alive, macs = find_devices(targets, timeout=timeout, parallel=workers, own=own)
+        alive, macs = find_devices(targets, timeout=timeout, parallel=workers, own=own,
+                                   on_found=board.found if board else None)
     else:  # --probe-silent: treat every address as a possible device
         alive, macs = {ip: [] for ip in targets}, arp_table()
     log.info("Found %d live device(s) out of %d addresses", len(alive), len(targets))
+    if board and skip_silent:
+        for ip in alive:
+            board.found(ip, macs.get(ip))
+        board.checking(alive)
 
     # Devices only known from an older ARP cache entry: confirm they are still
     # there while the port scan runs (a device that has left must not be listed).
@@ -1108,7 +1121,8 @@ def discover(
     live = sorted(alive, key=ipaddress.ip_address)
     log.info("Stage: Checking ports on %d device(s) (%d ports each)", len(live), len(scan_list))
     by_ip = scan_ports(live, scan_list, timeout=timeout, parallel=workers, per_host=per_host,
-                       skip_firewalled=skip_silent and profile != "thorough")
+                       skip_firewalled=skip_silent and profile != "thorough",
+                       on_open=board.port if board else None)
     hosts = [by_ip[ip] for ip in live]
     identify_services(hosts, timeout)
 
@@ -1128,6 +1142,8 @@ def discover(
         if not skip_silent and not host.answered and not host.mac:
             continue  # --probe-silent: nothing there after all
         keep.append(host)
+        if board:
+            board.host(host, done=not (probe_modbus_devices and MODBUS_PORT in host.open_ports))
         label = host.hostname or host.netbios_name or host.mdns_name or ""
         ports_text = ", ".join(f"{p}/{n}" for p, n in sorted(host.open_ports.items())) or "no open ports"
         log.info("%s%s: %s", host.ip, f" ({label})" if label else "", ports_text)
@@ -1137,6 +1153,13 @@ def discover(
             if MODBUS_PORT in host.open_ports:
                 scope.require(host.ip)
                 host.modbus = probe_modbus(host.ip, timeout=timeout)
+                if board:
+                    board.host(host)
+    if board:
+        kept = {h.ip for h in keep}
+        for ip in live:
+            if ip not in kept:
+                board.remove(ip)
     keep.sort(key=lambda h: ipaddress.ip_address(h.ip))
     return keep
 

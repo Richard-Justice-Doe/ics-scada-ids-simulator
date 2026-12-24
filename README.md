@@ -205,6 +205,50 @@ On first run it creates a Python environment, asks you to choose a console passw
 - Discovery uses Windows' own ARP table and ping (no admin rights needed). Run it from a laptop
   plugged into the segment you assess: devices behind firewalls or routers may not answer.
 
+### Custom searches and the live view
+
+"What to look for" on the Scan tab limits a scan to one kind of device: servers, Wi-Fi access
+points, routers/switches/firewalls, industrial controllers, cameras, printers or workstations
+(`--target servers|access_points|network|controllers|cameras|printers|workstations` on the CLI).
+Every address is still swept, but with the Standard profile only the ports that kind of device uses
+are checked, so the scan is quicker. Only devices whose evidence matches are reported, and each one
+says why it matched (open ports, network-card maker, web page title, name). A device that shows
+no evidence is never claimed. Access points are mostly recognised by maker, so run "Update
+vulnerability data" first to load the network-card maker list.
+
+While a scan runs, the "Live: found so far" table shows each device as it is found, its open ports
+as they appear and what it looks like. In a custom search, matches are highlighted.
+
+### Watch the network: scheduled scans, change alerts and fix tracking
+
+**Repeat this scan on a schedule** saves the scan form as an hourly, daily or weekly run. A schedule
+is a standing authorization: it needs the same scope check, ticket and "I am authorized" box as a
+manual scan, plus an end date (at most a year). After that date it stops by itself. Runs go through
+the normal scan path (one at a time, audit log). A run missed while the console was off is skipped,
+not caught up later, so a plant never gets a surprise scan at start-up. Each finished run is
+compared with the previous run of the same schedule: new and missing devices, newly opened or closed
+ports, new and fixed problems. These comparisons show under **Watch the network**. Set
+`CHANGE_WEBHOOK_URL` to also post them to Slack, Teams or any JSON webhook.
+
+On every problem in the scan results you can **Mark fixed** or **Accept risk** (with a reason).
+A "fixed" mark is only trusted once a later active scan has looked at that device and port again.
+It then shows *verified* or *still there*. Traffic captures never verify a fix. The AI review is
+told which fixes were verified, which did not work, and which risks were accepted, so it stops
+pushing accepted risks and puts failed fixes first.
+
+**Re-scan this device** (on a device in recent scan results) checks just that device again with
+the same ticket and settings, so you can confirm a fix in minutes. It only works for scans up to 30
+days old; after that, start a new scan with a current ticket.
+
+### Security report for managers
+
+**Ask AI → Security report** writes a 7 to 90 day report covering the state of the network, what
+changed (scheduled scans), sensor activity, fix tracking and the top priorities from the latest
+AI review. The figures and tables are computed from the data. The AI writes only the summary at the
+top, and that summary is checked: if it mentions any number or date that is not in the data, it is
+withheld and a rule-based summary is used instead. Open the report and print it to PDF, or download
+it as Markdown.
+
 ### Plants that do not allow scanning: analyse a traffic capture
 
 On the **Scan network** tab, **Analyse a traffic capture** accepts a `.pcap` or `.pcapng` file.

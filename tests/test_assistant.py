@@ -40,11 +40,17 @@ def _devices(n=2):
 
 
 # ------------------------------------------------------------------ context and checks
-def test_context_puts_asked_device_first_with_fix_guidance():
-    ctx = assistant.build_context(f"How do I fix {HMI}?", devices=_devices(), notes=[{"ip": PLC, "text": "PLC-1"}])
-    assert ctx["devices"][0]["ip"] == HMI
-    fix = ctx["devices"][0]["problems"][0]["fix"]
-    assert "jump host" in fix["first_step"] and ctx["site_notes"] == [f"{PLC}: PLC-1"]
+def test_data_block_is_the_same_for_every_question_and_focus_adds_details():
+    notes = [{"ip": PLC, "text": "PLC-1"}]
+    a = assistant.build_context(devices=_devices(), notes=notes)
+    b = assistant.build_context(f"How do I fix {HMI}?", devices=_devices(), notes=notes)
+    assert a == b and a["site_notes"] == [f"{PLC}: PLC-1"]  # same prefix -> Ollama reuses its cached reading
+    focused = assistant.focus(f"How do I fix {HMI}?", _devices())
+    assert [d["ip"] for d in focused] == [HMI] and "jump host" in focused[0]["problems"][0]["fix"]["first_step"]
+    m1 = assistant.build_messages("What first?", a)
+    m2 = assistant.build_messages(f"How do I fix {HMI}?", a, focused=focused)
+    assert m1[:3] == m2[:3] == assistant.prefix_messages(a)
+    assert HMI in m2[-1]["content"] and m2[-1]["content"].endswith(f"How do I fix {HMI}?")
 
 
 def test_context_stays_within_budget():
@@ -104,6 +110,30 @@ def test_stream_reports_errors():
     down = OllamaClient("m", stream_post=lambda u, b, t: (_ for _ in ()).throw(urllib.error.URLError("refused")))
     with pytest.raises(OllamaError, match="cannot reach"):
         list(down.stream([]))
+
+
+def test_same_context_size_and_keep_alive_everywhere():
+    import analyst.summarize as s
+    sent = []
+
+    def post(url, body, timeout):
+        sent.append(json.loads(body))
+        return json.dumps({"message": {"content": "{}"}, "prompt_eval_count": 900, "prompt_eval_duration": 3e9,
+                           "load_duration": 1e8, "done_reason": "length"}).encode()
+
+    def stream_post(url, body, timeout):
+        sent.append(json.loads(body))
+        return iter([b'{"message":{"content":"ok"}}\n',
+                     b'{"done":true,"eval_count":12,"eval_duration":2000000000,"prompt_eval_count":40}\n'])
+
+    client = OllamaClient("m", post=post, stream_post=stream_post)
+    client.chat([], {"type": "object"})
+    assert client.prefill([{"role": "user", "content": "data"}])["read_s"] == 3.0
+    assert "".join(client.stream([], max_tokens=123)) == "ok"
+    assert client.last_timing["wrote_tokens"] == 12 and client.last_timing["write_s"] == 2.0
+    assert {p["options"]["num_ctx"] for p in sent} == {s.NUM_CTX}  # a different size would reload the model
+    assert {p["keep_alive"] for p in sent} == {s.KEEP_ALIVE}
+    assert sent[1]["options"]["num_predict"] == 1 and sent[2]["options"]["num_predict"] == 123
 
 
 # ------------------------------------------------------------------ status and re-review
@@ -166,7 +196,7 @@ def test_ask_streams_grounded_answer_and_learns(console):
     events = _events(resp)
     assert [e["type"] for e in events] == ["start", "chunk", "chunk", "done"]
     done = events[-1]
-    assert done["unverified"] == ["CVE-2099-0001"] and done["id"]
+    assert done["unverified"] == ["CVE-2099-0001"] and done["id"] and done["timing"]["total_s"] >= 0
     facts = seen["messages"][0][1]["content"]
     assert PLC in facts and "Modbus/TCP has no authentication" in facts
 
@@ -182,6 +212,22 @@ def test_ask_streams_grounded_answer_and_learns(console):
     assert data.status_code == 200 and "attachment" in data.headers["Content-Disposition"]
     record = json.loads(data.get_data(as_text=True).splitlines()[0])
     assert record["messages"][-1]["content"] == "Say which hosts need 502."
+
+
+def test_warm_up_reads_the_data_block_once(console, monkeypatch):
+    import time as _time
+    import analyst.summarize as summarize
+    client, headers, _ = console
+    calls = []
+    monkeypatch.setattr(summarize.OllamaClient, "prefill", lambda self, messages: calls.append(messages) or {"read_s": 1.0})
+    for _ in range(2):
+        assert client.post("/api/ai/warm", headers=headers).status_code == 202
+        deadline = _time.time() + 5
+        while client.get("/api/ai/status").get_json()["warm"] != "warm" and _time.time() < deadline:
+            _time.sleep(0.05)
+    assert client.get("/api/ai/status").get_json()["warm"] == "warm"
+    assert len(calls) == 1  # unchanged data: the second warm-up is skipped
+    assert calls[0][1]["content"].startswith("Network data:")
 
 
 def test_ask_validation_and_csrf(console):

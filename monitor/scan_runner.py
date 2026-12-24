@@ -30,15 +30,18 @@ import subprocess
 import sys
 import threading
 from collections import Counter, deque
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from scanner.localnet import PRIVATE_NETWORKS, local_networks
+from scanner.targets import TARGETS
+from scanner.targets import options as target_options
 from shared.scope import MAX_HOSTS_DEFAULT, Scope, ScopeError
 
 TICKET_RE = re.compile(r"^[A-Za-z0-9._:/#-]{1,64}$")
 SCAN_ID_RE = re.compile(r"^\d{8}T\d{6}Z-[0-9a-f]{6}$")
 LOG_LINES = 400
+RESCAN_MAX_DAYS = 30
 PROFILE_NAMES = ("all", "standard", "thorough")
 SEVERITY_ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4}
 CAPTURE_EXTENSIONS = (".pcap", ".pcapng", ".cap")
@@ -114,6 +117,7 @@ class ScanManager:
             "cve_cache": bool(self.cve_cache and os.path.exists(self.cve_cache)),
             "vulndb": self.vulndb is not None,
             "profiles": list(PROFILE_NAMES),
+            "targets": target_options(),
         }
 
     def _allowed(self, net) -> bool:
@@ -123,7 +127,19 @@ class ScanManager:
         with self._lock:
             if self._current is None:
                 return {"status": "idle"}
-            return {**self._current, "log": list(self._log)}
+            current = {**self._current, "log": list(self._log)}
+        if current.get("kind") == "scan":
+            current["live"] = self.live(current["id"])
+        return current
+
+    def live(self, scan_id: str) -> dict | None:
+        """What the running scan has found so far (scanner/live.py), or None."""
+        if not SCAN_ID_RE.match(scan_id or ""):
+            return None
+        try:
+            return json.loads((self.output_dir / scan_id / "live.json").read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
 
     def history(self, limit: int = 20) -> list[dict]:
         out = []
@@ -204,11 +220,14 @@ class ScanManager:
         return scope
 
     def start(self, *, scope_text: str, ticket: str, authorized: bool, operator: str,
-              gentle: bool = True, modbus_probe: bool = True, profile: str = "standard") -> dict:
+              gentle: bool = True, modbus_probe: bool = True, profile: str = "standard",
+              target: str = "all", extra_meta: dict | None = None) -> dict:
         scope = self.validate(scope_text, ticket, authorized)
         ticket = ticket.strip()
         if profile not in PROFILE_NAMES:
             raise ScanError("Choose Standard, Thorough or All ports.")
+        if target not in TARGETS:
+            raise ScanError("Choose what to look for from the list.")
         with self._lock:
             if self._current and self._current["status"] == "running":
                 raise ScanError("A scan is already running. Wait for it to finish or cancel it.", 409)
@@ -225,6 +244,8 @@ class ScanManager:
                 "--devices-json", str(scan_dir / "devices.json"),
                 "--audit-log", str(self.output_dir / "audit.jsonl"),
                 "--profile", profile,
+                "--target", target,
+                "--live-json", str(scan_dir / "live.json"),
             ]
             if gentle:
                 # Few connections to any one device at a time (fragile PLCs), many devices in parallel.
@@ -244,10 +265,36 @@ class ScanManager:
                 "id": scan_id, "status": "running", "kind": "scan", "scope": str(scope),
                 "addresses": sum(1 for _ in scope.hosts()),  # usable addresses, as the scanner counts them
                 "ticket": ticket, "operator": operator, "gentle": gentle, "modbus_probe": modbus_probe,
-                "profile": profile,
+                "profile": profile, "target": target, "target_label": TARGETS[target]["label"],
                 "started": _utc(), "finished": None, "returncode": None, "summary": None,
+                **(extra_meta or {}),
             }
             return self._launch(scan_dir, cmd, meta)
+
+    def rescan(self, scan_id: str, ip: str, *, operator: str) -> dict:
+        """Scan one device of a finished scan again, under that scan's ticket and settings
+        (for checking a fix straight away). Only recent scans, only devices that scan found."""
+        path = self._scan_dir(scan_id)
+        meta = json.loads((path / "meta.json").read_text(encoding="utf-8"))
+        if meta.get("kind", "scan") != "scan" or meta.get("status") != "done":
+            raise ScanError("Only devices from a finished active scan can be re-scanned.")
+        try:
+            devices = json.loads((path / "devices.json").read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            devices = []
+        if ip not in {d.get("ip") for d in devices if isinstance(d, dict)}:
+            raise ScanError("That device is not in this scan.")
+        try:
+            started = datetime.strptime(meta.get("started", ""), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+        except ValueError:
+            started = None
+        if started is None or datetime.now(timezone.utc) - started > timedelta(days=RESCAN_MAX_DAYS):
+            raise ScanError(f"This scan is older than {RESCAN_MAX_DAYS} days, so its approval may have ended. "
+                            "Start a new scan with a current ticket instead.")
+        return self.start(scope_text=ip, ticket=meta.get("ticket", ""), authorized=True, operator=operator,
+                          gentle=meta.get("gentle", True), modbus_probe=meta.get("modbus_probe", True),
+                          profile=meta.get("profile", "standard"), target="all",
+                          extra_meta={"rescan_of": scan_id, "rescan_ip": ip})
 
     def start_capture(self, upload, *, ticket: str, authorized: bool, operator: str) -> dict:
         """Analyse an uploaded pcap/pcapng passively (scanner/capture.py). Nothing is sent to the network.

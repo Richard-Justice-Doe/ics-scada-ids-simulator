@@ -32,6 +32,7 @@ import getpass
 import hmac
 import json
 import os
+import re
 import secrets
 import sys
 import threading
@@ -44,10 +45,14 @@ from flask import Flask, Response, jsonify, render_template, request, send_file,
 from werkzeug.security import check_password_hash, generate_password_hash
 
 try:  # sensor image: shared/ is on PYTHONPATH
-    from device_inventory import network_devices, summarize_devices
+    from device_inventory import finished_scans, network_devices, summarize_devices
+    from fix_status import fix_status
+    from fix_status import summary as fix_summary
     from site_memory import MemoryError_, SiteMemory
 except ImportError:  # console image: shared/ is a package under /app
-    from shared.device_inventory import network_devices, summarize_devices
+    from shared.device_inventory import finished_scans, network_devices, summarize_devices
+    from shared.fix_status import fix_status
+    from shared.fix_status import summary as fix_summary
     from shared.site_memory import MemoryError_, SiteMemory
 
 UI_DIR = Path(__file__).resolve().parent / "ui"
@@ -225,6 +230,7 @@ def create_app(
     memory_dir: str | None = None,
     ollama_url: str = "http://localhost:11434",
     ollama_model: str = "",
+    scheduler=None,
 ) -> Flask:
     if not allow_no_auth and not (user and password_hash):
         raise ValueError("dashboard credentials required (or allow_no_auth for the lab)")
@@ -364,6 +370,64 @@ def create_app(
                                             note=str(body.get("note", "")), author=current_user())
         return jsonify(record), 201
 
+    # ---------------------------------------------------------- fix tracking
+    def all_scans_dir():
+        return scans_dir or (str(scan_manager.output_dir) if scan_manager else None)
+
+    @app.get("/api/fixes")
+    def api_fixes():
+        if memory is None:
+            return jsonify({"enabled": False, "fixes": [], "summary": {}})
+        entries = fix_status(memory.fix_marks(), finished_scans(all_scans_dir()))
+        return jsonify({"enabled": True, "fixes": entries[:API_LIMIT_DEFAULT], "summary": fix_summary(entries)})
+
+    @app.post("/api/fixes")
+    def api_fix_mark():
+        body = request.get_json(silent=True) or {}
+        record = site_memory().mark_finding(
+            host=str(body.get("host", "")), port=body.get("port"), title=str(body.get("title", "")),
+            status=str(body.get("status", "")), note=str(body.get("note", "")), author=current_user(),
+            scan_id=str(body.get("scan_id", "")), severity=str(body.get("severity", "")))
+        return jsonify(record), 201
+
+    # ------------------------------------------------- scheduled scans
+    def schedules():
+        if scheduler is None:
+            raise ScanningDisabled()
+        return scheduler
+
+    @app.get("/api/schedules")
+    def api_schedules():
+        if scheduler is None:
+            return jsonify({"enabled": False, "schedules": [], "changes": []})
+        return jsonify({"enabled": True, "schedules": scheduler.schedules(), "changes": scheduler.changes()})
+
+    @app.post("/api/schedules")
+    def api_schedule_create():
+        from scheduler import ScheduleError
+        try:
+            return jsonify(schedules().create(request.get_json(silent=True) or {}, current_user())), 201
+        except ScheduleError as exc:
+            return error(str(exc), 400)
+
+    @app.post("/api/schedules/<schedule_id>/<action>")
+    def api_schedule_action(schedule_id, action):
+        from scheduler import ScheduleError
+        sched = schedules()
+        try:
+            if action == "pause":
+                return jsonify(sched.set_enabled(schedule_id, False, current_user()))
+            if action == "resume":
+                return jsonify(sched.set_enabled(schedule_id, True, current_user()))
+            if action == "delete":
+                sched.delete(schedule_id, current_user())
+                return jsonify({"deleted": schedule_id})
+            if action == "run":
+                return jsonify(sched.run_now(schedule_id, current_user())), 202
+        except ScheduleError as exc:
+            return error(str(exc), 409 if "already running" in str(exc) else 400)
+        return error("Unknown action.", 404)
+
     @app.get("/api/feedback")
     def api_feedback_list():
         return jsonify({"enabled": memory is not None, "feedback": memory.feedback()[:200] if memory else []})
@@ -394,6 +458,39 @@ def create_app(
                                scans_dir=scans_dir or (str(scan_manager.output_dir) if scan_manager else None),
                                inventory_path=inventory_path)
 
+    def ask_inputs():
+        """(devices, data block, learned examples): identical between questions while nothing changes."""
+        devices = current_devices()
+        reviews = read_incidents(reviews_path, sort_key="generated") if reviews_path else []
+        context = assistant.build_context(devices=devices, review=reviews[0] if reviews else None,
+                                          alerts=read_alerts(files)[:200], notes=memory.notes() if memory else [])
+        learned = assistant.examples(memory.conversations(), memory.feedback()) if memory else {}
+        return devices, context, learned
+
+    def new_client():
+        return OllamaClient(model, ollama_url, timeout=float(os.environ.get("OLLAMA_TIMEOUT", "300")))
+
+    # Warm-up: read the data block before the first question, so the answer starts quickly.
+    warm = {"state": "cold", "key": None, "at": 0.0, "read_s": None}
+
+    def warm_up() -> None:
+        try:
+            _devices, context, learned = ask_inputs()
+            prefix = assistant.prefix_messages(context, learned)
+            key = hash(json.dumps(prefix, sort_keys=True))
+            if warm["key"] == key and time.monotonic() - warm["at"] < 20 * 60:
+                return  # already read, and the model is still loaded (keep_alive 30 min)
+            if not ask_lock.acquire(blocking=False):
+                return  # answering: that reads the data anyway
+            try:
+                warm["state"] = "warming"
+                timing = new_client().prefill(prefix)
+                warm.update(state="warm", key=key, at=time.monotonic(), read_s=timing.get("read_s"))
+            finally:
+                ask_lock.release()
+        except Exception:  # noqa: BLE001 - warm-up is an optimisation; never surface its failures
+            warm["state"] = "cold"
+
     @app.get("/api/ai/status")
     def api_ai_status():
         ready, reason = ai_ready()
@@ -402,12 +499,21 @@ def create_app(
         rated = [f for f in memory.feedback()] if memory else []
         return jsonify({
             "model": model or None, "ready": ready, "reason": reason, "ask_enabled": bool(model),
-            "answering": ask_lock.locked(), "analyst": analyst,
+            "answering": ask_lock.locked() and warm["state"] != "warming", "warm": warm["state"],
+            "analyst": analyst,
             "learning": {"answers": len(memory.conversations()) if memory else 0,
                          "rated_helpful": sum(f.get("verdict") == "helpful" for f in rated),
                          "rated_wrong": sum(f.get("verdict") == "wrong" for f in rated),
                          "notes": len(memory.notes()) if memory else 0},
         })
+
+    @app.post("/api/ai/warm")
+    def api_ai_warm():
+        if not model or not ai_ready()[0]:
+            return jsonify({"warm": "unavailable"}), 200
+        if warm["state"] != "warming":
+            threading.Thread(target=warm_up, name="ai-warm", daemon=True).start()
+        return jsonify({"warm": "started"}), 202
 
     @app.post("/api/ai/review")
     def api_ai_rereview():
@@ -439,13 +545,12 @@ def create_app(
         if len(question) > 1000:
             return error("Keep the question under 1000 characters.", 400)
         history = [h for h in (body.get("history") or [])[-4:] if isinstance(h, dict)]
-        reviews = read_incidents(reviews_path, sort_key="generated") if reviews_path else []
-        context = assistant.build_context(question, devices=current_devices(), review=reviews[0] if reviews else None,
-                                          alerts=read_alerts(files)[:200], notes=memory.notes() if memory else [])
-        learned = (assistant.examples(memory.conversations(), memory.feedback()) if memory else {})
-        messages = assistant.build_messages(question, context, history=history, learned=learned)
+        devices, context, learned = ask_inputs()
+        focused = assistant.focus(question, devices)
+        messages = assistant.build_messages(question, context, history=history, learned=learned, focused=focused)
         user_name = current_user()
-        client = OllamaClient(model, ollama_url, timeout=float(os.environ.get("OLLAMA_TIMEOUT", "300")))
+        client = new_client()
+        started = time.monotonic()
 
         def event(obj) -> str:
             return "data: " + json.dumps(obj, ensure_ascii=False) + "\n\n"
@@ -459,17 +564,23 @@ def create_app(
                              "devices_given": len(context.get("devices", []))})
                 parts: list[str] = []
                 try:
-                    for piece in client.stream(messages):
+                    for piece in client.stream(messages, max_tokens=assistant.MAX_ANSWER_TOKENS):
                         parts.append(piece)
                         yield event({"type": "chunk", "text": piece})
                 except OllamaError as exc:
                     yield event({"type": "error", "message": f"The AI could not answer: {exc}"})
                     return
                 answer = "".join(parts).strip()
-                flagged = assistant.unverified(answer, context)
+                given = {**context, "asked_devices": focused} if focused else context
+                flagged = assistant.unverified(answer, given)
                 saved = (memory.add_conversation(question=question, answer=answer, model=model, author=user_name,
-                                                 context=context, unverified=flagged) if memory and answer else None)
-                yield event({"type": "done", "id": saved["id"] if saved else None, "unverified": flagged})
+                                                 context=given, unverified=flagged) if memory and answer else None)
+                # The model has just read this data block: the next question can reuse it.
+                warm.update(state="warm", key=hash(json.dumps(assistant.prefix_messages(context, learned),
+                                                              sort_keys=True)), at=time.monotonic())
+                yield event({"type": "done", "id": saved["id"] if saved else None, "unverified": flagged,
+                             "timing": {**getattr(client, "last_timing", {}),
+                                        "total_s": round(time.monotonic() - started, 1)}})
             finally:
                 ask_lock.release()
 
@@ -485,6 +596,91 @@ def create_app(
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d")
         return Response(body, mimetype="application/x-ndjson",
                         headers={"Content-Disposition": f'attachment; filename="ics-ai-training-{stamp}.jsonl"'})
+
+    # -------------------------------------------------------------- reports
+    # Security report for managers (analyst/report.py): facts from the data, a checked AI summary.
+    # Built in the background (the model takes a while on a laptop); one at a time, never alongside an answer.
+    reports_dir = Path(memory_dir) / "reports" if memory_dir else None
+    report_job = {"state": "idle", "id": None, "error": None, "started": None}
+    report_lock = threading.Lock()
+    REPORT_ID = re.compile(r"^\d{8}T\d{6}Z-[0-9a-f]{6}$")
+
+    def build_report(days: int, report_id: str) -> None:
+        from analyst import report as report_mod
+        try:
+            reviews = read_incidents(reviews_path, sort_key="generated") if reviews_path else []
+            facts = report_mod.build_facts(
+                site=site_name, days=days, devices=current_devices(), scans=finished_scans(all_scans_dir()),
+                changes=scheduler.changes(limit=1000) if scheduler else [],
+                fixes=fix_status(memory.fix_marks(), finished_scans(all_scans_dir())) if memory else [],
+                alerts=read_alerts(files), incidents=read_incidents(incidents_path) if incidents_path else [],
+                review=reviews[0] if reviews else None)
+            client = None
+            if model and ai_ready()[0]:
+                if ask_lock.acquire(timeout=600):  # wait for a running answer to finish
+                    try:
+                        summary = report_mod.ai_summary(new_client(), facts)
+                    finally:
+                        ask_lock.release()
+                else:
+                    summary = {**report_mod.rule_summary(facts), "ai_error": "the AI was busy"}
+            else:
+                summary = report_mod.ai_summary(client, facts)
+            reports_dir.mkdir(parents=True, exist_ok=True)
+            (reports_dir / f"{report_id}.md").write_text(report_mod.render_markdown(facts, summary), encoding="utf-8")
+            (reports_dir / f"{report_id}.html").write_text(report_mod.render_html(facts, summary), encoding="utf-8")
+            (reports_dir / f"{report_id}.json").write_text(json.dumps(
+                {"id": report_id, "days": days, "generated": facts["generated"], "by": summary.get("by"),
+                 "ai_withheld": summary.get("ai_withheld"), "ai_error": summary.get("ai_error"),
+                 "author": report_job.get("author"), "summary": summary.get("summary")}), encoding="utf-8")
+            report_job.update(state="done", id=report_id)
+        except Exception as exc:  # noqa: BLE001 - shown to the user
+            report_job.update(state="failed", error=f"The report could not be built: {exc}")
+
+    @app.get("/api/reports")
+    def api_reports():
+        if reports_dir is None:
+            return jsonify({"enabled": False, "reports": [], "job": report_job})
+        out = []
+        if reports_dir.exists():
+            for path in sorted(reports_dir.glob("*.json"), reverse=True)[:30]:
+                try:
+                    out.append(json.loads(path.read_text(encoding="utf-8")))
+                except (OSError, json.JSONDecodeError):
+                    continue
+        return jsonify({"enabled": True, "reports": out, "job": report_job, "ai": bool(model)})
+
+    @app.post("/api/reports")
+    def api_report_create():
+        if reports_dir is None:
+            return error("Reports need the analyst data folder (site memory) on this console.", 404)
+        body = request.get_json(silent=True) or {}
+        try:
+            days = int(body.get("days", 7))
+        except (TypeError, ValueError):
+            days = 0
+        if days not in (7, 14, 30, 90):
+            return error("Choose 7, 14, 30 or 90 days.", 400)
+        with report_lock:
+            if report_job["state"] == "running":
+                return error("A report is already being written.", 409)
+            report_id = f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{secrets.token_hex(3)}"
+            report_job.update(state="running", id=report_id, error=None, author=current_user(),
+                              started=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+        threading.Thread(target=build_report, args=(days, report_id), name="report", daemon=True).start()
+        return jsonify(report_job), 202
+
+    @app.get("/api/reports/<report_id>.<ext>")
+    def api_report_file(report_id, ext):
+        if reports_dir is None or not REPORT_ID.match(report_id) or ext not in ("md", "html"):
+            return error("No such report.", 404)
+        path = reports_dir / f"{report_id}.{ext}"
+        if not path.exists():
+            return error("No such report.", 404)
+        if ext == "md":
+            return send_file(path, mimetype="text/markdown", as_attachment=True,
+                             download_name=f"security-report-{report_id[:8]}.md")
+        return send_file(path, mimetype="text/html")
 
     # ------------------------------------------------------------- scanning
     class ScanningDisabled(Exception):
@@ -513,7 +709,20 @@ def create_app(
                 gentle=body.get("gentle", True) is not False,
                 modbus_probe=body.get("modbus_probe", True) is not False,
                 profile=str(body.get("profile", "standard")),
+                target=str(body.get("target", "all")),
             )
+        except ScanError as exc:
+            return error(str(exc), exc.status)
+        return jsonify(meta), 202
+
+    @app.post("/api/scan/<scan_id>/rescan")
+    def api_scan_rescan(scan_id):
+        """Re-scan one device of a recent scan (same ticket and settings), e.g. to check a fix now."""
+        manager = scanning()
+        body = request.get_json(silent=True) or {}
+        from scan_runner import ScanError
+        try:
+            meta = manager.rescan(scan_id, str(body.get("ip", "")), operator=current_user())
         except ScanError as exc:
             return error(str(exc), exc.status)
         return jsonify(meta), 202
@@ -656,7 +865,11 @@ def main(argv: list[str]) -> int:
     except Exception as exc:  # noqa: BLE001 - bad SCAN_* setting: refuse to start with a clear message
         print(f"Refusing to start: {exc}", file=sys.stderr)
         return 2
+    scheduler = None
     if scan_manager:
+        from scheduler import Scheduler
+        scheduler = Scheduler(scan_manager, webhook_url=os.environ.get("CHANGE_WEBHOOK_URL", ""))
+        scheduler.start()
         print(f"Scan button enabled. Detected networks: "
               f"{', '.join(str(n) for n in scan_manager.detected) or 'none'}; "
               f"allowed: {scan_manager.allowed_label}", file=sys.stderr)
@@ -679,7 +892,8 @@ def main(argv: list[str]) -> int:
                      scans_dir=os.environ.get("SCANS_DIR"),
                      memory_dir=os.environ.get("ANALYST_MEMORY_DIR") or None,
                      ollama_url=os.environ.get("OLLAMA_URL", "http://localhost:11434"),
-                     ollama_model=os.environ.get("OLLAMA_MODEL", ""))
+                     ollama_model=os.environ.get("OLLAMA_MODEL", ""),
+                     scheduler=scheduler)
     app.run(host=os.environ.get("DASHBOARD_BIND", "0.0.0.0"),
             port=int(os.environ.get("DASHBOARD_PORT", "8080")),
             ssl_context=ssl_context, threaded=True, debug=False)

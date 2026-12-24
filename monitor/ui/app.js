@@ -101,7 +101,7 @@
     });
     for (const panel of TABS) $(`panel-${panel}`).hidden = panel !== name;
     if (name === "devices") { loadDevices(); loadNotes(); }
-    if (name === "ask") { loadAskHistory(); loadAiStatus(); setTimeout(() => $("ask-input").focus(), 50); }
+    if (name === "ask") { loadAskHistory(); warmAi(); loadAiStatus(); loadReports(); setTimeout(() => $("ask-input").focus(), 50); }
     if (name === "scan" && meta && meta.scan.enabled) {
       pollScan();
       // Show the latest finished scan straight away instead of an empty page.
@@ -502,6 +502,12 @@
     for (const [k, v] of Object.entries(d.ics_identity || {})) add(k, v);
     add("Last scanned", d.scanned ? localTime(d.scanned) : (d.not_seen ? "" : "Never: run a scan to check its services"));
     body.append(kv);
+    if (scanId) {
+      const again = el("button", { type: "button", class: "secondary small rescan-btn", text: "Re-scan this device" });
+      again.addEventListener("click", () => rescanDevice(scanId, d));
+      body.append(el("div", { class: "rescan-row" }, again,
+        el("span", { class: "field-help", text: " Checks just this device again now, with this scan's ticket and settings (e.g. after a fix)." })));
+    }
 
     if ((d.services || []).length) {
       body.append(el("h4", { class: "occ-title", text: "Services" }),
@@ -721,6 +727,7 @@
   function validateForm() {
     const ready = Boolean($("scope").value.trim() && $("ticket").value.trim() && $("authorized").checked);
     $("scan-btn").disabled = !ready || scanRunning;
+    $("schedule-btn").disabled = !ready;
     $("btn-help").textContent = scanRunning
       ? "A scan is already running. Wait for it to finish or stop it."
       : ready
@@ -732,6 +739,23 @@
     const picked = document.querySelector('input[name="profile"]:checked');
     return picked ? picked.value : "all";
   };
+
+  const targetValue = () => ($("target") && $("target").value) || "all";
+
+  // "What to look for": filled from the server's list of custom searches.
+  function setupTargets() {
+    const sel = $("target");
+    const opts = (meta && meta.scan && meta.scan.targets) || [];
+    if (!sel || !opts.length) return;
+    sel.replaceChildren(...opts.map((o) => el("option", { value: o.value, text: o.label })));
+    const help = () => {
+      const o = opts.find((x) => x.value === sel.value);
+      $("target-help").textContent = o ? o.help
+        + (o.value === "all" ? "" : " Every address is still checked, but only matching devices are reported.") : "";
+    };
+    sel.addEventListener("change", help);
+    help();
+  }
 
   const PROFILE_TEXT = {
     all: "All ports: every device, every TCP port (1 to 65535)",
@@ -770,6 +794,8 @@
     $("confirm-scope").textContent = scopeText;
     const lines = [
       `Approval / ticket: ${$("ticket").value.trim()}`,
+      targetValue() === "all" ? "Looks for: every device"
+        : `Looks for: ${$("target").selectedOptions[0].textContent} only (other devices are not reported)`,
       PROFILE_TEXT[profileValue()] || PROFILE_TEXT.standard,
       $("gentle").checked ? "Gentle mode: few connections to each device at a time" : "Normal speed (gentle mode is off)",
       $("probe").checked ? "Reads device make, model and firmware (read-only)" : "Only checks which services are open",
@@ -801,10 +827,12 @@
           gentle: $("gentle").checked,
           modbus_probe: $("probe").checked,
           profile: profileValue(),
+          target: targetValue(),
         }),
       });
       $("authorized").checked = false; // every scan needs a fresh confirmation
       watchScanId = started.id;
+      liveSeen.clear();
       $("results-card").hidden = true;
       toast("Scan started");
       pollScan();
@@ -884,6 +912,7 @@
       await showResults(st.id);
     }
     loadHistory();
+    loadWatch();
   }
 
   function renderRunning(st) {
@@ -917,9 +946,11 @@
       rows.push(["Addresses", `${st.scope} (${fmtCount(st.addresses)} total)`]);
       if (found) rows.push(["Devices found", found[1]]);
       if (found) rows.push(["Open ports so far", String(openSoFar)]);
+      if (st.target && st.target !== "all") rows.push(["Looking for", st.target_label || st.target]);
       rows.push(["Ticket", st.ticket], ["Started by", st.operator],
         ["Mode", `${st.gentle ? "Gentle" : "Normal"}, ${st.profile === "all" ? "all ports" : st.profile || "standard"}`]);
     }
+    renderLive(st);
     for (const [k, v] of rows) {
       kv.append(el("dt", { text: k }), el("dd", { text: String(v) }));
     }
@@ -927,6 +958,41 @@
     const atBottom = out.scrollHeight - out.scrollTop - out.clientHeight < 24;
     out.textContent = log.join("\n");
     if (atBottom) out.scrollTop = out.scrollHeight;
+  }
+
+  // Live table of what the running scan has found (scanner/live.py snapshot).
+  const liveSeen = new Set();
+  function renderLive(st) {
+    const live = st.live;
+    const devices = (live && live.devices) || [];
+    $("live-wrap").hidden = st.kind === "capture" || !devices.length;
+    if ($("live-wrap").hidden) return;
+    const custom = st.target && st.target !== "all";
+    const label = (st.target_label || "").toLowerCase();
+    const matched = devices.filter((d) => d.match).length;
+    const done = devices.filter((d) => d.state === "done").length;
+    $("live-caption").textContent = custom
+      ? `${devices.length} device${devices.length === 1 ? "" : "s"} on the network, ${done} fully checked. `
+        + `${matched} match${matched === 1 ? "es" : ""} "${label}" so far (highlighted). Updates every few seconds.`
+      : `${devices.length} device${devices.length === 1 ? "" : "s"} found, ${done} fully checked. Updates every few seconds.`;
+    // Matches first in a custom search, then by address (the snapshot is in address order).
+    const order = custom ? [...devices.filter((d) => d.match), ...devices.filter((d) => !d.match)] : devices;
+    const rows = order.map((d) => {
+      const isNew = !liveSeen.has(d.ip);
+      liveSeen.add(d.ip);
+      const ports = d.ports.length ? d.ports.map((p) => (p.service ? `${p.port} (${p.service})` : String(p.port))).join(", ")
+        : d.state === "done" ? "none" : "checking…";
+      let kind = d.type || (d.state === "done" ? "Unknown" : "checking…");
+      if (custom && d.state === "done") kind = d.match ? `✓ ${d.match}` : `${kind} (not a match)`;
+      const cls = [isNew ? "live-new" : "", custom && d.match ? "live-match" : "",
+        custom && d.state === "done" && !d.match ? "live-miss" : ""].filter(Boolean).join(" ");
+      return el("tr", { class: cls },
+        el("td", { class: "mono", text: d.ip }),
+        el("td", { class: "wrap", text: [d.name, d.vendor].filter(Boolean).join("  ·  ") || "—" }),
+        el("td", { class: "wrap", text: ports }),
+        el("td", { class: "wrap", text: kind }));
+    });
+    $("live-body").replaceChildren(...rows);
   }
 
   async function showResults(id, scroll = true) {
@@ -963,8 +1029,10 @@
     box.replaceChildren();
     if (s.status === "failed" && s.error) box.append(el("p", { class: "form-error", text: s.error }));
     const withProblems = devices.filter((d) => problems.some((f) => f.host === d.ip)).length;
+    const custom = s.target && s.target !== "all";
     $("devices-caption").textContent = devices.length
-      ? `${devices.length} device${devices.length === 1 ? "" : "s"} found, ${withProblems} with problems. `
+      ? `${custom ? `Custom search (${s.target_label || s.target}): ` : ""}`
+        + `${devices.length} ${custom ? "matching " : ""}device${devices.length === 1 ? "" : "s"} found, ${withProblems} with problems. `
         + "Most serious first; click a device to see its software and what to fix."
       : "";
     if (!devices.length && s.kind === "capture") {
@@ -978,10 +1046,15 @@
         : off.length
           ? `No devices responded. ${off.join(", ")} is not a network this computer is on `
             + `(it is on ${(meta.scan.detected_networks || []).join(", ")}): scan that network instead.`
-          : "No devices responded inside the scanned addresses." }));
+          : custom
+            ? `No device on the network looks like ${(s.target_label || s.target).toLowerCase()}. `
+              + "If you expected some, run \"Every device\" to see everything that answered."
+            : "No devices responded inside the scanned addresses." }));
     } else {
       box.append(deviceTable(devices));
-      devices.forEach((d, i) => box.append(deviceCard(d, findings.filter((f) => f.host === d.ip), i)));
+      await loadFixes();
+      const active = s.kind !== "capture" && s.status === "done";  // a capture cannot verify fixes or be re-scanned
+      devices.forEach((d, i) => box.append(deviceCard(d, findings.filter((f) => f.host === d.ip), i, active ? s.id : null)));
     }
     if (scroll) $("results-card").scrollIntoView({ behavior: "smooth", block: "start" });
   }
@@ -1017,7 +1090,7 @@
       el("table", { class: "history" }, el("thead", {}, head), el("tbody", {}, ...rows)));
   }
 
-  function deviceCard(d, deviceFindings, index) {
+  function deviceCard(d, deviceFindings, index, scanId) {
     const problems = deviceFindings.filter((f) => f.severity !== "INFO")
       .sort((a, b) => (SEV_RANK[a.severity] ?? 9) - (SEV_RANK[b.severity] ?? 9));
     const worst = problems.length ? sevNorm(problems[0].severity) : null;
@@ -1052,6 +1125,7 @@
     add("MAC address", d.mac, true);
     add("Network card maker", d.vendor);
     add("Looks like", d.type);
+    add("Matched the search because", d.match_reason);
     if (d.found_by && d.found_by.length) add("Found because it", d.found_by.map((r) => FOUND_BY[r] || r).join(", "));
     if (d.firewalled && !(d.services || []).length) add("Note", "No port answered: the device is firewalled or only allows other services.");
     const identity = d.ics_identity || {};
@@ -1080,7 +1154,7 @@
     }
     if (others.length) {
       body.append(el("h4", { class: "occ-title", text: "Problems to fix (most serious first)" }));
-      others.forEach((f) => body.append(findingCard(f)));
+      others.forEach((f) => body.append(findingCard(f, scanId)));
     }
     if (vulns.length) {
       const kevCount = vulns.filter((f) => f.evidence && f.evidence.kev).length;
@@ -1088,11 +1162,11 @@
         `Known vulnerabilities in its software: ${vulns.length}`
         + (kevCount ? ` (${kevCount} actively exploited)` : "") }));
       const SHOW = 5;
-      vulns.slice(0, SHOW).forEach((f) => body.append(findingCard(f)));
+      vulns.slice(0, SHOW).forEach((f) => body.append(findingCard(f, scanId)));
       if (vulns.length > SHOW) {
         const more = el("details", { class: "more-vulns" },
           el("summary", { text: `Show ${vulns.length - SHOW} more known vulnerabilities` }));
-        vulns.slice(SHOW).forEach((f) => more.append(findingCard(f)));
+        vulns.slice(SHOW).forEach((f) => more.append(findingCard(f, scanId)));
         body.append(more);
       }
     }
@@ -1100,7 +1174,83 @@
     return card;
   }
 
-  function findingCard(f) {
+  async function rescanDevice(scanId, d) {
+    if (scanRunning) { toast("A scan is already running. Wait for it to finish."); return; }
+    if (!window.confirm(`Re-scan ${d.ip}${d.display_name && d.display_name !== d.ip ? ` (${d.display_name})` : ""} now?\n\n`
+      + "Only this device is contacted, read-only, with the same ticket and settings as this scan.")) return;
+    try {
+      const started = await api(`/api/scan/${encodeURIComponent(scanId)}/rescan`, { method: "POST", body: JSON.stringify({ ip: d.ip }) });
+      watchScanId = started.id;
+      liveSeen.clear();
+      toast(`Re-scanning ${d.ip}`);
+      $("scan-status-card").scrollIntoView({ behavior: "smooth", block: "start" });
+      pollScan();
+    } catch (ex) {
+      toast(ex.message);
+    }
+  }
+
+  // ------------------------------------------------------------ fix tracking
+  let fixes = new Map(); // "host|port|title" -> {state, status, note, author, checked_by, ...}
+  const fixKey = (f) => `${f.host}|${f.port ?? null}|${f.title}`.replace("|undefined|", "|null|");
+  const FIX_STATE = {
+    pending: ["fix-pending", "Marked fixed: the next scan will check it"],
+    verified: ["fix-ok", "Fix verified by a later scan"],
+    not_fixed: ["fix-bad", "Marked fixed, but a later scan still found it"],
+    accepted: ["fix-accepted", "Accepted risk"],
+  };
+
+  async function loadFixes() {
+    try {
+      const data = await api("/api/fixes");
+      fixes = new Map((data.fixes || []).map((e) => [e.key.replace("|None|", "|null|"), e]));
+      return data;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function fixBlock(f, scanId) {
+    const box = el("div", { class: "fix-track" });
+    const draw = () => {
+      box.replaceChildren();
+      const mark = fixes.get(fixKey(f));
+      if (mark) {
+        const [cls, label] = FIX_STATE[mark.state] || ["fix-pending", mark.state];
+        const by = `${mark.author || "someone"}, ${localTime(mark.created)}`;
+        box.append(el("span", { class: `fix-badge ${cls}`, text: label }),
+          el("span", { class: "field-help", text: ` ${mark.note ? `"${mark.note}" ` : ""}(${by})` }));
+        const reopen = el("button", { type: "button", class: "linkish", text: "Undo" });
+        reopen.addEventListener("click", () => send("open", ""));
+        box.append(reopen);
+        return;
+      }
+      const note = el("input", { class: "fix-note", maxlength: "500", placeholder: "What was done, or why the risk is accepted" });
+      const fixed = el("button", { type: "button", class: "secondary small", text: "Mark fixed" });
+      const accept = el("button", { type: "button", class: "secondary small", text: "Accept risk" });
+      const err = el("span", { class: "form-error", hidden: true });
+      fixed.addEventListener("click", () => send("fixed", note.value, err));
+      accept.addEventListener("click", () => send("accepted", note.value, err));
+      box.append(note, fixed, accept, err);
+    };
+    async function send(status, note, err) {
+      try {
+        await api("/api/fixes", { method: "POST", body: JSON.stringify({
+          host: f.host, port: f.port ?? null, title: f.title, severity: f.severity, status, note, scan_id: scanId }) });
+        await loadFixes();
+        draw();
+        loadWatch();
+        toast(status === "fixed" ? "Marked fixed. The next scan will check it."
+          : status === "accepted" ? "Risk accepted. The AI will stop pushing this one." : "Mark removed");
+      } catch (ex) {
+        if (err) { err.textContent = ex.message; err.hidden = false; } else toast(ex.message);
+      }
+    }
+    draw();
+    return box;
+  }
+
+  function findingCard(f, scanId) {
     const sev = sevNorm(f.severity);
     const card = el("div", { class: "finding" },
       el("div", { class: "finding-top" },
@@ -1113,7 +1263,221 @@
       fix.append(el("strong", { text: "How to fix: " }), document.createTextNode(f.recommendation));
       card.append(fix);
     }
+    if (scanId && f.host && f.severity !== "INFO" && fixesEnabled) card.append(fixBlock(f, scanId));
     return card;
+  }
+
+  // ------------------------------------------------------------ reports
+  let reportTimer = null;
+  async function loadReports() {
+    let data;
+    try {
+      data = await api("/api/reports");
+    } catch (_) {
+      return;
+    }
+    $("reports-card").hidden = !data.enabled;
+    if (!data.enabled) return;
+    const job = data.job || {};
+    const running = job.state === "running";
+    $("report-btn").disabled = running;
+    $("report-status").textContent = running
+      ? (data.ai ? "Writing… the AI summary can take a minute or two on this laptop." : "Writing…") : "";
+    $("report-error").hidden = job.state !== "failed";
+    if (job.state === "failed") $("report-error").textContent = job.error;
+    clearTimeout(reportTimer);
+    if (running) reportTimer = setTimeout(loadReports, 3000);
+    $("report-list").replaceChildren(...(data.reports || []).map((rep) => {
+      const id = encodeURIComponent(rep.id);
+      const by = rep.by === "rules" ? "rule-based summary" : `AI summary (${rep.by})`;
+      return el("div", { class: "report-row" },
+        el("div", {},
+          el("strong", { text: `${rep.days}-day report` }),
+          el("span", { class: "muted", text: `  ${localTime(rep.generated)}  ·  ${by}${rep.author ? `  ·  by ${rep.author}` : ""}` })),
+        rep.ai_withheld ? el("div", { class: "field-help", text: `AI summary not used: ${rep.ai_withheld}.` }) : null,
+        rep.summary ? el("p", { class: "report-summary", text: rep.summary }) : null,
+        el("div", { class: "sched-actions" },
+          el("a", { class: "button secondary small", href: `/api/reports/${id}.html`, target: "_blank", rel: "noopener", text: "Open (print to PDF)" }),
+          el("a", { class: "button secondary small", href: `/api/reports/${id}.md`, download: "", text: "Download Markdown" })));
+    }));
+    if (!(data.reports || []).length) $("report-list").replaceChildren(el("p", { class: "muted", text: "No reports yet." }));
+  }
+
+  async function writeReport() {
+    $("report-error").hidden = true;
+    try {
+      await api("/api/reports", { method: "POST", body: JSON.stringify({ days: Number($("report-days").value) }) });
+      loadReports();
+    } catch (ex) {
+      $("report-error").textContent = ex.message;
+      $("report-error").hidden = false;
+    }
+  }
+
+  // ------------------------------------------------------- watch the network
+  let fixesEnabled = true;
+  const EVERY_TEXT = { hourly: "every hour", daily: "every day", weekly: "every week" };
+  const DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+
+  function whenText(sc) {
+    if (sc.every === "hourly") return `every hour at :${sc.at.slice(3)}`;
+    if (sc.every === "weekly") return `every ${DAYS[sc.weekday] || "week"} at ${sc.at}`;
+    return `every day at ${sc.at}`;
+  }
+
+  function changeSummary(c) {
+    if (c.skipped) return `Skipped the run due ${c.due ? localTime(c.due) : ""}: ${c.reason}.`;
+    if (c.first_run) return `First run: recorded ${c.devices} device(s) and ${c.problems} problem(s) as the starting point.`;
+    if (!c.change_count) return `No changes (${c.devices} device(s)).`;
+    const parts = [
+      [c.new_devices, "new device"], [c.missing_devices, "missing device"], [c.new_ports, "device with newly open ports"],
+      [c.new_problems, "new problem"], [c.fixed_problems, "problem fixed"], [c.closed_ports, "device with closed ports"],
+    ].filter(([list]) => list && list.length).map(([list, label]) => `${list.length} ${label}${list.length === 1 ? "" : "s"}`);
+    return `${parts.join(", ")}.`;
+  }
+
+  function changeDetails(c) {
+    const items = [];
+    for (const d of c.new_devices || []) {
+      items.push(["bad", `New device ${d.ip}${d.name ? ` (${d.name})` : ""}: ${[d.type, d.vendor].filter(Boolean).join(", ") || "unknown"}`
+        + `${d.open_ports && d.open_ports.length ? `, ports ${d.open_ports.join(", ")}` : ""}`]);
+    }
+    for (const d of c.missing_devices || []) items.push(["warn", `Missing: ${d.ip}${d.name ? ` (${d.name})` : ""} did not answer this time`]);
+    for (const p of c.new_ports || []) items.push(["bad", `${p.ip}: newly open port${p.ports.length === 1 ? "" : "s"} ${p.ports.join(", ")}`]);
+    for (const f of c.new_problems || []) items.push(["bad", `New ${titleCase(sevNorm(f.severity))}: ${f.host}${f.port ? `:${f.port}` : ""} ${f.title}`]);
+    for (const f of c.fixed_problems || []) items.push(["ok", `Fixed: ${f.host}${f.port ? `:${f.port}` : ""} ${f.title}`]);
+    for (const p of c.closed_ports || []) items.push(["ok", `${p.ip}: port${p.ports.length === 1 ? "" : "s"} ${p.ports.join(", ")} now closed`]);
+    return items;
+  }
+
+  async function loadWatch() {
+    if (!meta || !meta.scan.enabled) return;
+    let data;
+    try {
+      data = await api("/api/schedules");
+    } catch (_) {
+      return;
+    }
+    $("watch-card").hidden = !data.enabled;
+    if (!data.enabled) return;
+    const list = $("schedule-list");
+    list.replaceChildren(...(data.schedules || []).map((sc) => {
+      const state = sc.expired ? "Authorization ended" : sc.enabled ? `Next run ${localTime(sc.next_run)}` : "Paused";
+      const buttons = el("div", { class: "sched-actions" });
+      const btn = (label, action, cls = "secondary small") => {
+        const b = el("button", { type: "button", class: cls, text: label });
+        b.addEventListener("click", () => scheduleAction(sc, action));
+        buttons.append(b);
+      };
+      if (!sc.expired) btn("Run now", "run");
+      if (!sc.expired) btn(sc.enabled ? "Pause" : "Resume", sc.enabled ? "pause" : "resume");
+      btn("Delete", "delete", "danger small");
+      return el("div", { class: `schedule${sc.enabled && !sc.expired ? "" : " paused"}` },
+        el("div", { class: "schedule-head" },
+          el("strong", { text: sc.name }),
+          el("span", { class: "muted", text: `  ${whenText(sc)}  ·  ${state}` })),
+        el("div", { class: "field-help", text:
+          `${sc.target_label || "Every device"} on ${sc.scope}  ·  ${sc.profile}${sc.gentle ? ", gentle" : ""}  ·  ticket ${sc.ticket}`
+          + `  ·  authorized until ${sc.until}  ·  set up by ${sc.created_by}` }),
+        sc.last_error ? el("p", { class: "form-error", text: sc.last_error }) : null,
+        buttons);
+    }));
+    if (!(data.schedules || []).length) list.replaceChildren(el("p", { class: "muted", text: "No schedules yet." }));
+
+    const changes = data.changes || [];
+    $("change-list").replaceChildren(...(changes.length ? changes.slice(0, 15).map((c) => {
+      const det = el("details", { class: `change${c.change_count ? " has-changes" : ""}` },
+        el("summary", {},
+          el("span", { class: "alert-time", text: localTime(c.created) }),
+          el("strong", { text: ` ${c.schedule_name}: ` }),
+          document.createTextNode(changeSummary(c))));
+      const items = changeDetails(c);
+      if (items.length) det.append(el("ul", { class: "change-items" }, ...items.map(([k, t]) => el("li", { class: `ci-${k}`, text: t }))));
+      if (c.scan_id) {
+        const view = el("button", { type: "button", class: "secondary small", text: "View this scan" });
+        view.addEventListener("click", () => showResults(c.scan_id));
+        det.append(view);
+      }
+      return det;
+    }) : [el("p", { class: "muted", text: "No scheduled runs yet." })]));
+
+    const fx = await loadFixes();
+    fixesEnabled = Boolean(fx && fx.enabled);
+    const sm = (fx && fx.summary) || {};
+    $("fix-summary").replaceChildren(...[
+      ["fix-ok", `${sm.verified || 0} verified fixed`], ["fix-bad", `${sm.not_fixed || 0} still present after "fixed"`],
+      ["fix-pending", `${sm.pending || 0} waiting for the next scan`], ["fix-accepted", `${sm.accepted || 0} accepted risks`],
+    ].map(([cls, t]) => el("span", { class: `fix-badge ${cls}`, text: t })));
+    const bad = ((fx && fx.fixes) || []).filter((e) => e.state === "not_fixed" || e.state === "pending").slice(0, 10);
+    $("fix-list").replaceChildren(...bad.map((e) => el("div", { class: "field-help" },
+      el("span", { class: `fix-badge ${FIX_STATE[e.state][0]}`, text: e.state === "not_fixed" ? "Still there" : "Waiting" }),
+      document.createTextNode(` ${e.host}${e.port != null ? `:${e.port}` : ""} ${e.title}`
+        + (e.state === "not_fixed" ? ` (found again by the scan of ${localTime(e.checked_at)})` : "")))));
+  }
+
+  async function scheduleAction(sc, action) {
+    if (action === "delete" && !window.confirm(`Delete the schedule "${sc.name}"? Past results are kept.`)) return;
+    if (action === "run" && !window.confirm(`Run "${sc.name}" now on ${sc.scope}?`)) return;
+    try {
+      await api(`/api/schedules/${encodeURIComponent(sc.id)}/${action}`, { method: "POST" });
+      if (action === "run") { toast("Scheduled scan started"); pollScan(); }
+      loadWatch();
+    } catch (ex) {
+      toast(ex.message);
+    }
+  }
+
+  function isoDate(d) {
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  }
+
+  function openSchedule() {
+    const target = $("target").selectedOptions[0];
+    $("schedule-what").textContent = `${target ? target.textContent : "Every device"} on ${$("scope").value.trim()}, `
+      + `${profileValue()} profile${$("gentle").checked ? ", gentle mode" : ""}.`;
+    $("sched-ticket").textContent = $("ticket").value.trim();
+    const today = new Date();
+    const max = new Date(today.getTime() + 366 * 864e5);
+    $("sched-until").min = isoDate(today);
+    $("sched-until").max = isoDate(max);
+    if (!$("sched-until").value) $("sched-until").value = isoDate(new Date(today.getTime() + 90 * 864e5));
+    $("schedule-error").hidden = true;
+    syncEvery();
+    $("schedule-dialog").showModal();
+    $("sched-name").focus();
+  }
+
+  function syncEvery() {
+    const every = $("sched-every").value;
+    $("sched-weekday-wrap").hidden = every !== "weekly";
+    $("sched-at-label").textContent = every === "hourly" ? "Minute past each hour (uses the minutes)" : "Time";
+  }
+
+  async function saveSchedule() {
+    try {
+      await api("/api/schedules", { method: "POST", body: JSON.stringify({
+        name: $("sched-name").value, every: $("sched-every").value, at: $("sched-at").value,
+        weekday: Number($("sched-weekday").value), until: $("sched-until").value,
+        scope: $("scope").value, ticket: $("ticket").value, authorized: $("authorized").checked,
+        target: targetValue(), profile: profileValue(), gentle: $("gentle").checked, modbus_probe: $("probe").checked,
+      }) });
+      $("schedule-dialog").close();
+      $("authorized").checked = false;
+      validateForm();
+      toast("Schedule saved");
+      loadWatch();
+      $("watch-card").scrollIntoView({ behavior: "smooth", block: "start" });
+    } catch (ex) {
+      $("schedule-error").textContent = ex.message;
+      $("schedule-error").hidden = false;
+    }
+  }
+
+  function setupSchedules() {
+    $("schedule-btn").addEventListener("click", openSchedule);
+    $("schedule-no").addEventListener("click", () => $("schedule-dialog").close());
+    $("schedule-yes").addEventListener("click", saveSchedule);
+    $("sched-every").addEventListener("change", syncEvery);
   }
 
   async function loadHistory() {
@@ -1179,8 +1543,10 @@
       ["Questions answered", l.answers], ["Rated helpful", l.rated_helpful],
       ["Marked wrong (corrected)", l.rated_wrong], ["Site notes", l.notes],
     ].flatMap(([k, v]) => [el("dt", { text: k }), el("dd", { text: fmtCount(v) })]));
+    const warmText = { warming: " Reading your network data so answers start faster…", warm: " Ready: your network data is loaded." };
     $("ask-model").textContent = st.model
-      ? `Local model ${st.model} on this computer${st.ready ? "" : ` (${st.reason})`}. Nothing leaves the machine.` : "";
+      ? `Local model ${st.model} on this computer${st.ready ? "" : ` (${st.reason})`}. Nothing leaves the machine.`
+        + (st.ready ? (warmText[st.warm] || "") : "") : "";
 
     const rerun = $("review-rerun");
     const busyReview = analyst.state === "reviewing";
@@ -1193,6 +1559,18 @@
       loadDevices();
     }
     lastAnalystState = analyst.state;
+  }
+
+  function warmAi() {
+    api("/api/ai/warm", { method: "POST", body: "{}" }).catch(() => {});
+  }
+
+  function timingText(t) {
+    if (!t || !t.total_s) return "";
+    const parts = [`Answered in ${Math.round(t.total_s)} s`];
+    if (t.read_tokens) parts.push(`read ${fmtCount(t.read_tokens)} new tokens in ${Math.round(t.read_s)} s`);
+    if (t.wrote_tokens) parts.push(`wrote ${fmtCount(t.wrote_tokens)} in ${Math.round(t.write_s)} s`);
+    return parts.join(" · ") + (t.stopped === "length" ? ". Kept short: ask a follow-up for more detail." : "");
   }
 
   async function rerunReview() {
@@ -1231,8 +1609,11 @@
     setInterval(loadAiStatus, 3000);
   }
 
+  // Small models write markdown even when asked not to: show it as plain text (never as HTML).
+  const plain = (s) => String(s || "").replace(/\*\*|__|`/g, "").replace(/^#{1,6}\s+/gm, "");
+
   function bubble(who, text) {
-    const node = el("div", { class: `msg ${who}` }, el("div", { class: "msg-text", text }));
+    const node = el("div", { class: `msg ${who}` }, el("div", { class: "msg-text", text: who === "ai" ? plain(text) : text }));
     $("ask-log").append(node);
     $("ask-log").scrollTop = $("ask-log").scrollHeight;
     return node;
@@ -1306,12 +1687,14 @@
           } else if (ev.type === "chunk") {
             if (!started) { started = true; textNode.textContent = ""; node.classList.remove("thinking"); }
             answer += ev.text;
-            textNode.textContent = answer;
+            textNode.textContent = plain(answer);
             $("ask-log").scrollTop = $("ask-log").scrollHeight;
           } else if (ev.type === "error") {
             throw new Error(ev.message);
           } else if (ev.type === "done") {
             chat.push({ question, answer });
+            const took = timingText(ev.timing);
+            if (took) node.append(el("p", { class: "muted small", text: took }));
             finishAnswer(node, { id: ev.id, question, unverified: ev.unverified });
           }
         }
@@ -1350,6 +1733,9 @@
       return;
     }
     setupScan();
+    setupTargets();
+    setupSchedules();
+    $("report-btn").addEventListener("click", writeReport);
     setupAsk();
     await Promise.all([loadAlerts(), loadIncidents()]);
     scheduleAlerts();
