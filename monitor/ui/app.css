@@ -441,3 +441,11 @@ a.button.small { padding: 3px 10px; font-size: 13px; }
 .presets .chip { margin: 2px; }
 .presets .chip.mine { border-style: dashed; }
 .toolbar a.button.small { margin-left: 6px; }
+
+/* ---- rogue devices / windows ---- */
+.change.has-rogue { border-left-color: #cf222e; background: rgba(207, 34, 46, .05); }
+.change-items .ci-rogue { color: #cf222e; font-weight: 700; }
+.windows-box { margin: 10px 0; }
+.window-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 6px 0; }
+.window-days { display: inline-flex; flex-wrap: wrap; gap: 4px; }
+.check.inline { display: inline-flex; gap: 2px; margin: 0; }

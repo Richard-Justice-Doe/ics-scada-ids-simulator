@@ -668,6 +668,21 @@ def create_app(
     if scheduler is not None and reports_dir is not None:
         scheduler.report_hook = scheduled_report
 
+    @app.get("/api/watch/windows")
+    def api_windows():
+        if scheduler is None:
+            return jsonify({"enabled": False, "windows": [], "blocked_now": None})
+        return jsonify({"enabled": True, "windows": scheduler.windows(), "blocked_now": scheduler.blocked(scheduler.clock())})
+
+    @app.post("/api/watch/windows")
+    def api_windows_set():
+        from scheduler import ScheduleError
+        body = request.get_json(silent=True) or {}
+        try:
+            return jsonify({"windows": schedules().set_windows(body.get("windows") or [], current_user())})
+        except (ScheduleError, TypeError, ValueError, AttributeError) as exc:
+            return error(str(exc) if isinstance(exc, ScheduleError) else "Windows not valid.", 400)
+
     @app.get("/api/reports/settings")
     def api_report_settings():
         if scheduler is None:

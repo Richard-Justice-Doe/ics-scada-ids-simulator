@@ -798,6 +798,10 @@
     ];
     const off = offNetworkParts(scopeText);
     const items = lines.map((t) => el("li", { text: t }));
+    if (blockedNow) {
+      items.unshift(el("li", { class: "form-error", text: `Warning: this is a production-critical window (${windowText(blockedNow)}). `
+        + "Scheduled scans are held off now. Only continue if operations agreed to this scan." }));
+    }
     if (off.length) {
       const nets = (meta.scan.detected_networks || []).join(", ");
       items.unshift(el("li", { class: "form-error", text:
@@ -1375,7 +1379,8 @@
     for (const c of changes) { if (c.id === lastChangeSeen) break; fresh.push(c); }
     lastChangeSeen = newest.id;
     for (const c of fresh.reverse()) {
-      if (c.change_count || c.skipped) notify(`${c.schedule_name}: changes found`, changeSummary(c));
+      if (c.rogue_devices) notify(`${c.schedule_name}: possible rogue device`, changeSummary(c));
+      else if (c.change_count || c.skipped) notify(`${c.schedule_name}: changes found`, changeSummary(c));
     }
   }
 
@@ -1465,7 +1470,8 @@
     if (c.first_run) return `First run: recorded ${c.devices} device(s) and ${c.problems} problem(s) as the starting point.`;
     if (!c.change_count) return `No changes (${c.devices} device(s)).`;
     const parts = [
-      [c.new_devices, "new device"], [c.missing_devices, "missing device"], [c.new_ports, "device with newly open ports"],
+      [(c.new_devices || []).filter((d) => d.rogue), "possible rogue device"],
+      [(c.new_devices || []).filter((d) => !d.rogue), "new device"], [c.missing_devices, "missing device"], [c.new_ports, "device with newly open ports"],
       [c.new_problems, "new problem"], [c.fixed_problems, "problem fixed"], [c.closed_ports, "device with closed ports"],
     ].filter(([list]) => list && list.length).map(([list, label]) => `${list.length} ${label}${list.length === 1 ? "" : "s"}`);
     return `${parts.join(", ")}.`;
@@ -1473,7 +1479,10 @@
 
   function changeDetails(c) {
     const items = [];
-    for (const d of c.new_devices || []) {
+    for (const d of (c.new_devices || []).filter((x) => x.rogue)) {
+      items.push(["rogue", `ROGUE? ${d.ip}${d.name ? ` (${d.name})` : ""}: ${d.rogue.join("; ")}`]);
+    }
+    for (const d of (c.new_devices || []).filter((x) => !x.rogue)) {
       items.push(["bad", `New device ${d.ip}${d.name ? ` (${d.name})` : ""}: ${[d.type, d.vendor].filter(Boolean).join(", ") || "unknown"}`
         + `${d.open_ports && d.open_ports.length ? `, ports ${d.open_ports.join(", ")}` : ""}`]);
     }
@@ -1495,6 +1504,7 @@
     }
     $("watch-card").hidden = !data.enabled;
     if (!data.enabled) return;
+    loadWindows();
     const list = $("schedule-list");
     list.replaceChildren(...(data.schedules || []).map((sc) => {
       const state = sc.expired ? "Authorization ended" : sc.enabled ? `Next run ${localTime(sc.next_run)}` : "Paused";
@@ -1522,7 +1532,7 @@
     const changes = data.changes || [];
     notifyChanges(changes);
     $("change-list").replaceChildren(...(changes.length ? changes.slice(0, 15).map((c) => {
-      const det = el("details", { class: `change${c.change_count ? " has-changes" : ""}` },
+      const det = el("details", { class: `change${c.rogue_devices ? " has-rogue" : c.change_count ? " has-changes" : ""}` },
         el("summary", {},
           el("span", { class: "alert-time", text: localTime(c.created) }),
           el("strong", { text: ` ${c.schedule_name}: ` }),
@@ -1549,6 +1559,64 @@
       el("span", { class: `fix-badge ${FIX_STATE[e.state][0]}`, text: e.state === "not_fixed" ? "Still there" : "Waiting" }),
       document.createTextNode(` ${e.host}${e.port != null ? `:${e.port}` : ""} ${e.title}`
         + (e.state === "not_fixed" ? ` (found again by the scan of ${localTime(e.checked_at)})` : "")))));
+  }
+
+  // ------------------------------------------------- production-critical windows
+  let windowsState = [];
+  let blockedNow = null;
+  const DAY_SHORT = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+
+  function windowText(w) {
+    return `${w.label ? `${w.label}: ` : ""}${w.days.map((d) => DAY_SHORT[d]).join(", ")} ${w.from}-${w.to}`;
+  }
+
+  function renderWindows() {
+    $("windows-sum").textContent = windowsState.length
+      ? `  ${windowsState.map(windowText).join("  ·  ")}${blockedNow ? "  (in one now)" : ""}` : "  none set";
+    $("windows-list").replaceChildren(...windowsState.map((w, i) => {
+      const row = el("div", { class: "window-row" });
+      const days = el("span", { class: "window-days" }, ...DAY_SHORT.map((name, d) => {
+        const box = el("input", { type: "checkbox" });
+        box.checked = w.days.includes(d);
+        box.addEventListener("change", () => {
+          w.days = box.checked ? [...new Set([...w.days, d])].sort() : w.days.filter((x) => x !== d);
+        });
+        return el("label", { class: "check inline" }, box, el("span", { text: name }));
+      }));
+      const from = el("input", { type: "time", value: w.from });
+      const to = el("input", { type: "time", value: w.to });
+      const label = el("input", { maxlength: "60", placeholder: "Label (optional)", value: w.label || "" });
+      from.addEventListener("change", () => { w.from = from.value; });
+      to.addEventListener("change", () => { w.to = to.value; });
+      label.addEventListener("input", () => { w.label = label.value; });
+      const remove = el("button", { type: "button", class: "linkish", text: "Remove" });
+      remove.addEventListener("click", () => { windowsState.splice(i, 1); renderWindows(); });
+      row.append(days, from, el("span", { text: "to" }), to, label, remove);
+      return row;
+    }));
+  }
+
+  async function loadWindows() {
+    try {
+      const data = await api("/api/watch/windows");
+      if (!data.enabled) return;
+      windowsState = data.windows || [];
+      blockedNow = data.blocked_now;
+      renderWindows();
+    } catch (_) { /* scanning off */ }
+  }
+
+  async function saveWindows() {
+    $("windows-error").hidden = true;
+    try {
+      const data = await api("/api/watch/windows", { method: "POST", body: JSON.stringify({ windows: windowsState }) });
+      windowsState = data.windows;
+      toast("Production-critical windows saved");
+      loadWindows();
+    } catch (ex) {
+      $("windows-error").textContent = ex.message;
+      $("windows-error").hidden = false;
+    }
   }
 
   async function scheduleAction(sc, action) {
@@ -1614,6 +1682,11 @@
     $("schedule-no").addEventListener("click", () => $("schedule-dialog").close());
     $("schedule-yes").addEventListener("click", saveSchedule);
     $("sched-every").addEventListener("change", syncEvery);
+    $("window-add").addEventListener("click", () => {
+      windowsState.push({ days: [0, 1, 2, 3, 4], from: "06:00", to: "22:00", label: "" });
+      renderWindows();
+    });
+    $("windows-save").addEventListener("click", saveWindows);
   }
 
   async function loadHistory() {

@@ -374,6 +374,15 @@
           <div id="schedule-list"></div>
           <p class="field-help"><button type="button" class="secondary small" id="notify-btn">Turn on desktop notifications</button>
             <span id="notify-state"></span></p>
+          <details class="windows-box" id="windows-box">
+            <summary><strong>Production-critical windows</strong> <span class="muted" id="windows-sum"></span></summary>
+            <p class="field-help">Scheduled scans never run inside these windows: a run that falls in one is skipped and logged.
+              A window whose end is earlier than its start runs past midnight (e.g. 22:00 to 06:00).</p>
+            <div id="windows-list"></div>
+            <button type="button" class="secondary small" id="window-add">Add window</button>
+            <button type="button" class="primary small" id="windows-save">Save windows</button>
+            <p class="form-error" id="windows-error" role="alert" hidden></p>
+          </details>
           <h3>Recent changes</h3>
           <div id="change-list"><p class="muted">No scheduled runs yet.</p></div>
           <h3>Fix tracking</h3>

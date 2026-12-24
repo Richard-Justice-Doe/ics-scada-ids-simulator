@@ -322,3 +322,44 @@ def test_weekly_report_runs_once_per_slot(tmp_path):
     assert not sched._weekly_report_due(clock())             # missed by >12 h: wait for next week
     with pytest.raises(ScheduleError):
         sched.set_weekly_report(True, 9, "07:00")
+
+
+# ------------------------------------------------------------- rogue devices / windows
+def test_rogue_devices_are_flagged(tmp_path):
+    prev, cur = tmp_path / "prev", tmp_path / "cur"
+    for d in (prev, cur):
+        d.mkdir()
+    (prev / "devices.json").write_text(json.dumps([{"ip": PLC, "vendor": "Schneider Electric", "open_ports": [502]}]))
+    (cur / "devices.json").write_text(json.dumps([
+        {"ip": PLC, "vendor": "Schneider Electric", "open_ports": [502]},
+        {"ip": "10.0.0.50", "vendor": "Ubiquiti Inc", "open_ports": [22, 443]},           # an access point
+        {"ip": "10.0.0.51", "vendor": "Schneider Electric", "open_ports": [502]},          # known maker, listed
+        {"ip": "10.0.0.52", "vendor": "Raspberry Pi Trading Ltd", "open_ports": [22]}]))   # new maker
+    rec = compare(cur, prev, inventory={PLC: {}, "10.0.0.51": {}, "10.0.0.50": {}, "10.0.0.52": {}})
+    by_ip = {d["ip"]: d.get("rogue", []) for d in rec["new_devices"]}
+    assert any("Wi-Fi access point" in r for r in by_ip["10.0.0.50"])
+    assert by_ip["10.0.0.51"] == []
+    assert by_ip["10.0.0.52"] == ["network-card maker never seen here before: Raspberry Pi Trading Ltd"]
+    assert rec["rogue_devices"] == 2 and "ROGUE DEVICE 10.0.0.50" in change_text({"schedule_name": "N", **rec})
+    rec2 = compare(cur, prev, inventory={PLC: {}})
+    assert "not in the asset inventory" in {d["ip"]: d.get("rogue", []) for d in rec2["new_devices"]}["10.0.0.51"]
+
+
+def test_maintenance_windows_block_runs(tmp_path):
+    sched, mgr, clock = make(tmp_path)
+    with pytest.raises(ScheduleError):
+        sched.set_windows([{"days": [], "from": "06:00", "to": "22:00"}], "alice")
+    sched.set_windows([{"days": [3], "from": "02:00", "to": "04:00", "label": "Batch run"},
+                       {"days": [4], "from": "22:00", "to": "06:00"}], "alice")
+    assert sched.blocked(datetime(2026, 12, 24, 2, 30, tzinfo=TZ))["label"] == "Batch run"   # Thursday
+    assert sched.blocked(datetime(2026, 12, 26, 5, 0, tzinfo=TZ))                            # Sat morning, after Fri 22:00
+    assert not sched.blocked(datetime(2026, 12, 24, 4, 0, tzinfo=TZ))
+    with pytest.raises(ScheduleError, match="production-critical"):
+        sched.create(BODY, "alice")                     # 02:30 on Thursday is inside the window
+    s = sched.create({**BODY, "at": "05:00"}, "alice")
+    sched._update(s["id"], lambda x: x.update(next_run="2026-12-24T02:30+01:00"))
+    clock.t = datetime(2026, 12, 24, 2, 31, tzinfo=TZ)
+    sched.tick()
+    assert mgr.started == [] and "production-critical" in sched.changes()[0]["reason"]
+    sched.set_weekly_report(True, 0, "07:00")
+    assert len(sched.windows()) == 2                    # saving report settings keeps the windows

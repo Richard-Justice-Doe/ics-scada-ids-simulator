@@ -95,6 +95,34 @@ def _problems(scan_dir: Path) -> dict[str, dict]:
     return out
 
 
+def _evidence(d: dict) -> dict:
+    services = {s.get("port"): s for s in d.get("services") or [] if isinstance(s, dict)}
+    return {"ports": set(d.get("open_ports") or []), "services": services,
+            "banners": {p: s.get("banner") for p, s in services.items() if s.get("banner")},
+            "vendor": d.get("vendor"), "hostname": d.get("hostname"), "netbios_name": d.get("netbios_name"),
+            "mdns_name": d.get("mdns_name"), "role": d.get("role")}
+
+
+def rogue_reasons(d: dict, *, inventory: dict | None, known_vendors: set[str]) -> list[str]:
+    """Why a device that just appeared deserves attention (empty: an ordinary new device).
+
+    Evidence only: not in the asset inventory, looks like Wi-Fi / network equipment (someone's own
+    router or access point), or a network-card maker this network has never had before."""
+    from scanner.targets import match
+    reasons = []
+    if inventory and d.get("ip") not in inventory:
+        reasons.append("not in the asset inventory")
+    for target, label in (("access_points", "Wi-Fi access point"), ("network", "router / switch / firewall")):
+        why = match(target, _evidence(d))
+        if why and why != "this network's default gateway":
+            reasons.append(f"looks like a {label} ({why})")
+            break
+    vendor = d.get("vendor")
+    if vendor and known_vendors and vendor not in known_vendors and not vendor.startswith("Locally administered"):
+        reasons.append(f"network-card maker never seen here before: {vendor}")
+    return reasons
+
+
 def _brief_device(d: dict) -> dict:
     return {"ip": d.get("ip"), "name": d.get("display_name") or d.get("name") or d.get("hostname"),
             "type": d.get("type"), "vendor": d.get("vendor"), "open_ports": d.get("open_ports") or []}
@@ -104,7 +132,7 @@ def _brief_problem(f: dict) -> dict:
     return {"host": f.get("host"), "port": f.get("port"), "title": f.get("title"), "severity": f.get("severity")}
 
 
-def compare(current: Path, previous: Path | None) -> dict:
+def compare(current: Path, previous: Path | None, inventory: dict | None = None) -> dict:
     """What changed between two scan folders of the same schedule."""
     now_dev, now_prob = _devices(current), _problems(current)
     if previous is None:
@@ -123,9 +151,18 @@ def compare(current: Path, previous: Path | None) -> dict:
     new_problems = sorted((_brief_problem(f) for k, f in now_prob.items() if k not in old_prob),
                           key=lambda f: SEV_ORDER.get(f["severity"], 9))
     fixed = [_brief_problem(f) for k, f in old_prob.items() if k not in now_prob and f.get("host") in both]
+    known_vendors = {d.get("vendor") for d in old_dev.values() if d.get("vendor")}
+    new_devices = []
+    for ip in sorted(set(now_dev) - set(old_dev)):
+        brief = _brief_device(now_dev[ip])
+        reasons = rogue_reasons(now_dev[ip], inventory=inventory, known_vendors=known_vendors)
+        if reasons:
+            brief["rogue"] = reasons
+        new_devices.append(brief)
     rec = {
         "first_run": False, "devices": len(now_dev), "problems": len(now_prob),
-        "new_devices": [_brief_device(now_dev[ip]) for ip in sorted(set(now_dev) - set(old_dev))],
+        "new_devices": new_devices,
+        "rogue_devices": sum(bool(d.get("rogue")) for d in new_devices),
         "missing_devices": [_brief_device(old_dev[ip]) for ip in sorted(set(old_dev) - set(now_dev))],
         "new_ports": new_ports, "closed_ports": closed_ports,
         "new_problems": new_problems, "fixed_problems": fixed,
@@ -153,8 +190,9 @@ def change_text(record: dict) -> str:
         if record.get(key):
             parts.append(f"{len(record[key])} {label}")
     lines = [f"{name}: " + ", ".join(parts) + "."]
+    lines += [f"ROGUE DEVICE {d['ip']}: {'; '.join(d['rogue'])}" for d in record.get("new_devices", []) if d.get("rogue")][:5]
     lines += [f"NEW DEVICE {d['ip']} {d.get('type') or ''} {d.get('vendor') or ''}".rstrip()
-              for d in record.get("new_devices", [])[:5]]
+              for d in record.get("new_devices", []) if not d.get("rogue")][:5]
     lines += [f"NEW PORTS {p['ip']}: {', '.join(map(str, p['ports']))}" for p in record.get("new_ports", [])[:5]]
     lines += [f"[{f['severity']}] {f['host']}: {f['title']}" for f in record.get("new_problems", [])[:5]]
     return "\n".join(lines)
@@ -185,11 +223,18 @@ class Scheduler:
             data = {}
         return {**defaults, **{k: v for k, v in data.items() if k in defaults}}
 
+    def _raw_settings(self) -> dict:
+        try:
+            data = json.loads(self.settings_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
     def set_weekly_report(self, enabled: bool, weekday: int = 0, at: str = "07:00") -> dict:
         if not TIME_RE.match(str(at)) or not (isinstance(weekday, int) and 0 <= weekday <= 6):
             raise ScheduleError("Choose a day and a time (HH:MM) for the weekly report.")
         with self._lock:
-            settings = {**self.settings(), "weekly_report": bool(enabled), "report_weekday": weekday, "report_at": at}
+            settings = {**self._raw_settings(), "weekly_report": bool(enabled), "report_weekday": weekday, "report_at": at}
             tmp = self.settings_path.with_name(self.settings_path.name + ".tmp")
             tmp.write_text(json.dumps(settings, indent=2), encoding="utf-8")
             os.replace(tmp, self.settings_path)
@@ -210,7 +255,7 @@ class Scheduler:
     def _weekly_report(self, now: datetime) -> None:
         stamp = now.isoformat(timespec="minutes")
         with self._lock:  # mark first: a failing report must not be retried every tick
-            settings = {**self.settings(), "last_weekly_report": stamp}
+            settings = {**self._raw_settings(), "last_weekly_report": stamp}
             self.settings_path.write_text(json.dumps(settings, indent=2), encoding="utf-8")
         try:
             rep = self.report_hook(7) or {}
@@ -323,6 +368,9 @@ class Scheduler:
             "last_run": None, "last_scan_id": None, "last_result": None, "last_error": None,
         }
         schedule["next_run"] = next_run(schedule, self.clock()).isoformat(timespec="minutes")
+        if every != "hourly" and (window := self.blocked(datetime.fromisoformat(schedule["next_run"]))):
+            raise ScheduleError(f"{at} is inside a production-critical window "
+                                f"({window.get('label') or window['from'] + '-' + window['to']}). Pick another time.")
         with self._lock:
             schedules = self._load()
             if len(schedules) >= MAX_SCHEDULES:
@@ -420,6 +468,13 @@ class Scheduler:
                 self._update(s["id"], lambda x: x.update(
                     next_run=next_run(x, now).isoformat(timespec="minutes")))
                 continue
+            window = self.blocked(now)
+            if window:
+                self._record_change({"schedule_id": s["id"], "schedule_name": s["name"], "skipped": True,
+                                     "due": s["next_run"], "reason": "inside a production-critical window "
+                                     f"({window.get('label') or window['from'] + '-' + window['to']})"})
+                self._update(s["id"], lambda x: x.update(next_run=next_run(x, now).isoformat(timespec="minutes")))
+                continue
             if self.manager.status().get("status") == "running":
                 continue  # another scan is running: try again next tick (within the grace period)
             try:
@@ -445,9 +500,68 @@ class Scheduler:
         previous = self._previous_run(s["id"], scan_id)
         record = self._record_change({"schedule_id": s["id"], "schedule_name": s["name"], "scan_id": scan_id,
                                       "compared_with": previous.name if previous else None,
-                                      **compare(scan_dir, previous)})
+                                      **compare(scan_dir, previous, self._inventory())})
         log.info("%s", change_text(record))
         self._update(s["id"], lambda x: x.update(last_result="done", last_change_count=record["change_count"]))
+
+    def _inventory(self) -> dict:
+        path = getattr(self.manager, "inventory", None)
+        if not path:
+            return {}
+        try:
+            from device_inventory import load_assets
+        except ImportError:
+            from shared.device_inventory import load_assets
+        return load_assets(path)
+
+    # --------------------------------------------------- maintenance windows
+    # Production-critical times when scheduled scans must not run (e.g. weekdays 06:00-22:00 during a
+    # campaign). A run that falls inside a window is skipped and logged, like a missed run.
+    def windows(self) -> list[dict]:
+        try:
+            data = json.loads(self.settings_path.read_text(encoding="utf-8")).get("blocked_windows", [])
+        except (OSError, json.JSONDecodeError, AttributeError):
+            return []
+        return [w for w in data if isinstance(w, dict)]
+
+    def set_windows(self, windows: list, operator: str) -> list[dict]:
+        clean = []
+        for w in (windows or [])[:10]:
+            days = sorted({int(d) for d in (w.get("days") or []) if str(d).isdigit() and 0 <= int(d) <= 6})
+            start, end = str(w.get("from", "")), str(w.get("to", ""))
+            if not days or not TIME_RE.match(start) or not TIME_RE.match(end) or start == end:
+                raise ScheduleError("Each window needs at least one day and a from/to time (HH:MM), not equal.")
+            clean.append({"days": days, "from": start, "to": end,
+                          "label": " ".join(str(w.get("label") or "").split())[:60]})
+        with self._lock:
+            try:
+                data = json.loads(self.settings_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                data = {}
+            data["blocked_windows"] = clean
+            tmp = self.settings_path.with_name(self.settings_path.name + ".tmp")
+            tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            os.replace(tmp, self.settings_path)
+        try:
+            with open(self.manager.output_dir / "audit.jsonl", "a", encoding="utf-8") as handle:
+                handle.write(json.dumps({"timestamp": _utc_now(), "event": "maintenance_windows_set",
+                                         "windows": clean, "operator": operator}) + "\n")
+        except OSError:
+            pass
+        return clean
+
+    def blocked(self, when: datetime) -> dict | None:
+        """The window `when` falls in, or None. A window whose end is before its start runs past midnight."""
+        hm = when.strftime("%H:%M")
+        for w in self.windows():
+            if w["from"] < w["to"]:
+                if when.weekday() in w["days"] and w["from"] <= hm < w["to"]:
+                    return w
+            else:  # overnight, e.g. 22:00-06:00: the evening part on the listed day, the morning part on the next
+                if (when.weekday() in w["days"] and hm >= w["from"]) or \
+                        ((when.weekday() - 1) % 7 in w["days"] and hm < w["to"]):
+                    return w
+        return None
 
     def _previous_run(self, schedule_id: str, before: str) -> Path | None:
         from scan_runner import SCAN_ID_RE
