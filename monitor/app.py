@@ -668,6 +668,19 @@ def create_app(
     if scheduler is not None and reports_dir is not None:
         scheduler.report_hook = scheduled_report
 
+    @app.get("/api/compliance")
+    def api_compliance():
+        try:
+            from analyst import compliance
+        except ImportError:
+            return jsonify({"enabled": False})
+        devices = current_devices()
+        alerts = [a for a in read_alerts(files) if a.get("alert_type") != "BASELINE_LEARNED"]
+        fixes = fix_status(memory.fix_marks(), finished_scans(all_scans_dir())) if memory else []
+        body = compliance.build(devices, inventory=bool(inventory_path), sensor_alerts=len(alerts),
+                                scheduled=len(scheduler.schedules()) if scheduler else 0, fixes=fixes)
+        return jsonify({"enabled": True, **body})
+
     @app.get("/api/watch/windows")
     def api_windows():
         if scheduler is None:

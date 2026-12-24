@@ -7,7 +7,7 @@
   const CSRF = document.querySelector('meta[name="csrf-token"]').content;
   const SEV_RANK = { CRITICAL: 0, HIGH: 1, MEDIUM: 2, LOW: 3, INFO: 4 };
   const PAGE = 50;
-  const TABS = ["alerts", "devices", "incidents", "ask", "scan", "help"];
+  const TABS = ["alerts", "devices", "incidents", "ask", "compliance", "scan", "help"];
 
   let meta = null;
   let alerts = [];
@@ -101,6 +101,7 @@
     });
     for (const panel of TABS) $(`panel-${panel}`).hidden = panel !== name;
     if (name === "devices") { loadDevices(); loadNotes(); }
+    if (name === "compliance") loadCompliance();
     if (name === "ask") { loadAskHistory(); warmAi(); loadAiStatus(); loadReports(); setTimeout(() => $("ask-input").focus(), 50); }
     if (name === "scan" && meta && meta.scan.enabled) {
       pollScan();
@@ -320,6 +321,7 @@
       renderReview(latest);
     }
     renderDevices();
+    renderMap();
   }
 
   let shownReview = null;
@@ -452,6 +454,131 @@
     const hay = [d.ip, d.name, d.type, d.vendor, d.mac, ...(d.cves || []),
       ...(d.services || []).map((s) => `${s.service} ${s.product || ""} ${s.version || ""}`)].join(" ").toLowerCase();
     return hay.includes(deviceQuery);
+  }
+
+  // ------------------------------------------------------------ network map
+  // SVG built with createElementNS and textContent only (device names come from the network).
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  function svg(tag, attrs = {}, ...children) {
+    const node = document.createElementNS(SVG_NS, tag);
+    for (const [k, v] of Object.entries(attrs)) if (v != null) node.setAttribute(k, String(v));
+    for (const c of children) if (c != null) node.append(c);
+    return node;
+  }
+  const SEV_COLOR = { CRITICAL: "#cf222e", HIGH: "#e16f24", MEDIUM: "#d4a72c", LOW: "#2f81f7" };
+
+  function renderMap() {
+    const box = $("net-map");
+    if (!$("map-card").open) return;
+    const shown = devices.filter((d) => !d.not_seen).slice(0, 300);
+    const groups = new Map();
+    for (const d of shown) {
+      const key = (d.type || "Unidentified").replace(/ \(.*\)$/, "");
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(d);
+    }
+    const names = [...groups.keys()].sort((a, b) => groups.get(b).length - groups.get(a).length);
+    const W = 960, H = Math.max(520, 160 + names.length * 30), cx = W / 2, cy = H / 2;
+    const R = Math.min(W, H) / 2 - 110;
+    const pos = new Map();
+    const layer = svg("g");
+    names.forEach((name, gi) => {
+      const angle = (2 * Math.PI * gi) / Math.max(1, names.length) - Math.PI / 2;
+      const gx = cx + R * Math.cos(angle), gy = cy + R * Math.sin(angle);
+      const members = groups.get(name);
+      const cols = Math.ceil(Math.sqrt(members.length));
+      members.forEach((d, i) => {
+        const x = gx + ((i % cols) - (cols - 1) / 2) * 16, y = gy + (Math.floor(i / cols) - (cols - 1) / 2) * 16;
+        pos.set(d.ip, [x, y]);
+      });
+      const labelY = gy + (Math.ceil(members.length / cols) / 2) * 16 + 14;
+      layer.append(svg("text", { x: gx, y: labelY, "text-anchor": "middle", class: "map-label" },
+        document.createTextNode(`${name} (${members.length})`)));
+    });
+    const edges = svg("g", { class: "map-edges" });
+    const drawn = new Set();
+    let links = 0;
+    for (const d of shown) {
+      for (const peer of d.talks_to || []) {
+        const key = [d.ip, peer].sort().join("|");
+        if (drawn.has(key) || !pos.has(peer)) continue;
+        drawn.add(key);
+        links++;
+        const [x1, y1] = pos.get(d.ip), [x2, y2] = pos.get(peer);
+        edges.append(svg("line", { x1, y1, x2, y2 }));
+      }
+    }
+    const nodes = svg("g");
+    for (const d of shown) {
+      const [x, y] = pos.get(d.ip);
+      const dot = svg("circle", { cx: x, cy: y, r: d.unknown ? 7 : 6, fill: SEV_COLOR[d.worst] || "#8c959f",
+        class: `map-node${d.unknown ? " unknown" : ""}`, tabindex: 0 },
+        svg("title", {}, document.createTextNode(`${d.name ? `${d.name} ` : ""}${d.ip}\n${d.type || "Unidentified"}`
+          + `${d.vendor ? `, ${d.vendor}` : ""}${d.worst ? `\nWorst problem: ${d.worst}` : ""}`
+          + `${(d.talks_to || []).length ? `\nTalks to ${d.talks_to.length} device(s)` : ""}`)));
+      const open = () => {
+        $("device-search").value = d.ip;
+        deviceQuery = d.ip;
+        renderDevices();
+        const item = document.querySelector(`#device-list details[data-key="${CSS.escape(d.ip)}"]`);
+        if (item) { item.open = true; item.scrollIntoView({ behavior: "smooth", block: "center" }); }
+      };
+      dot.addEventListener("click", open);
+      dot.addEventListener("keydown", (e) => { if (e.key === "Enter") open(); });
+      nodes.append(dot);
+    }
+    box.replaceChildren(svg("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": "Network map" }, edges, layer, nodes));
+    $("map-caption").textContent = `${shown.length} devices in ${names.length} groups, ${links} conversation line${links === 1 ? "" : "s"}. `
+      + "Colour = worst problem (grey: none found); bigger dots = not in the asset inventory. Click a dot to open the device."
+      + (links ? "" : " No conversations yet: the passive sensor or a traffic capture shows who talks to whom.");
+  }
+
+  // ------------------------------------------------------------ compliance
+  let complianceData = null;
+  async function loadCompliance() {
+    try {
+      complianceData = await api("/api/compliance");
+    } catch (err) {
+      toast(err.message);
+      return;
+    }
+    renderCompliance();
+  }
+
+  function renderCompliance() {
+    const data = complianceData;
+    if (!data || !data.enabled) return;
+    $("comp-disclaimer").textContent = data.disclaimer;
+    $("comp-cards").replaceChildren(...Object.entries(data.frameworks).map(([name, f]) =>
+      el("div", { class: `stat${f.with_gaps ? " sev-HIGH" : ""}` },
+        el("span", { class: "stat-label", text: name }),
+        el("span", { class: "stat-num", text: `${f.with_gaps}/${f.controls}` }),
+        el("span", { class: "stat-hint", text: "controls with gaps found" }))));
+    const gapsOnly = $("comp-gaps-only").checked;
+    const fw = $("comp-framework").value;
+    const rows = data.controls.filter((c) => (!gapsOnly || c.status === "gaps") && (!fw || c.framework.startsWith(fw)));
+    $("comp-list").replaceChildren(...rows.map((c) => {
+      const sev = c.worst ? sevNorm(c.worst) : "OK";
+      const card = el("details", { class: `alert sev-${sev}` },
+        el("summary", {},
+          el("span", { class: `sev sev-${c.worst ? sev : "OK"}`, text: c.worst ? titleCase(sev) : "No gaps found" }),
+          el("span", { class: "alert-title", text: `${c.id}: ${c.name}` }),
+          el("span", { class: "alert-time", text: c.findings ? `${c.findings} finding${c.findings === 1 ? "" : "s"} on ${c.devices} device${c.devices === 1 ? "" : "s"}` : "" }),
+          el("span", { class: "alert-sub", text: c.framework })));
+      const body = el("div", { class: "alert-body" });
+      if (c.findings) {
+        body.append(el("p", { text: `Open findings by severity: ${Object.entries(c.by_severity).map(([k, v]) => `${v} ${k.toLowerCase()}`).join(", ")}.` }),
+          el("p", { class: "field-help", text: "Examples:" }), el("ul", {}, ...c.examples.map((x) => el("li", { text: x }))));
+      } else {
+        body.append(el("p", { class: "muted", text: "No scanner or capture finding maps to this control. That is not proof of compliance." }));
+      }
+      if (c.evidence.length) {
+        body.append(el("p", { class: "field-help", text: "Evidence this console sees:" }), el("ul", {}, ...c.evidence.map((x) => el("li", { text: x }))));
+      }
+      card.append(body);
+      return card;
+    }));
+    if (!rows.length) $("comp-list").replaceChildren(el("p", { class: "muted", text: "No controls match this filter." }));
   }
 
   function renderDevices() {
@@ -1948,6 +2075,9 @@
     $("live").addEventListener("change", () => { if ($("live").checked) loadAlerts(); });
     $("more").addEventListener("click", () => { shown += PAGE; renderAlerts(); });
     $("device-search").addEventListener("input", (e) => { deviceQuery = e.target.value.trim().toLowerCase(); renderDevices(); });
+    $("map-card").addEventListener("toggle", renderMap);
+    $("comp-gaps-only").addEventListener("change", renderCompliance);
+    $("comp-framework").addEventListener("change", renderCompliance);
     $("note-form").addEventListener("submit", addNote);
 
     try {

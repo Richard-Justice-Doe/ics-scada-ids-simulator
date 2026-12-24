@@ -37,6 +37,7 @@
       Incidents <span class="badge" id="tab-incident-count" hidden></span>
     </button>
     <button class="tab" role="tab" aria-selected="false" data-tab="ask" id="tab-ask" hidden>Ask AI</button>
+    <button class="tab" role="tab" aria-selected="false" data-tab="compliance">Compliance</button>
     <button class="tab" role="tab" aria-selected="false" data-tab="scan">Scan network</button>
     <button class="tab" role="tab" aria-selected="false" data-tab="help">Help</button>
   </nav>
@@ -142,6 +143,11 @@
         <p class="hint" id="note-empty">No notes yet.</p>
       </div>
 
+      <details class="card map-card" id="map-card">
+        <summary><strong>Network map</strong> <span class="muted">devices grouped by type; lines are conversations seen by the sensor or a traffic capture</span></summary>
+        <div id="net-map" class="net-map"></div>
+        <p class="field-help" id="map-caption"></p>
+      </details>
       <div class="toolbar">
         <input type="search" id="device-search" placeholder="Search by IP, name, vendor, CVE…" aria-label="Search devices">
         <a class="button secondary small" href="/api/export/devices.csv" download>Export devices (CSV)</a>
@@ -170,6 +176,19 @@
     </section>
 
     <!-- ============================== ASK AI ============================== -->
+    <section class="panel" id="panel-compliance" role="tabpanel" hidden>
+      <div class="card">
+        <h2>Compliance map: IEC 62443 and NIST CSF 2.0</h2>
+        <p class="muted" id="comp-disclaimer"></p>
+        <div class="cards small" id="comp-cards"></div>
+        <div class="toolbar">
+          <label class="check"><input type="checkbox" id="comp-gaps-only" checked> <span>Only controls with gaps</span></label>
+          <select id="comp-framework"><option value="">All frameworks</option><option value="IEC">IEC 62443</option><option value="NIST">NIST CSF 2.0</option></select>
+        </div>
+        <div id="comp-list"></div>
+      </div>
+    </section>
+
     <section class="panel" id="panel-ask" role="tabpanel" hidden>
       <div class="grid2 ask-layout">
         <div class="card ask-card">

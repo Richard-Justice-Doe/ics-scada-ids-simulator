@@ -449,3 +449,12 @@ a.button.small { padding: 3px 10px; font-size: 13px; }
 .window-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 6px 0; }
 .window-days { display: inline-flex; flex-wrap: wrap; gap: 4px; }
 .check.inline { display: inline-flex; gap: 2px; margin: 0; }
+
+/* ---- network map ---- */
+.map-card summary { cursor: pointer; }
+.net-map svg { width: 100%; height: auto; max-height: 720px; }
+.map-edges line { stroke: #8c959f; stroke-opacity: .45; stroke-width: 1; }
+.map-node { stroke: #fff; stroke-width: 1.5; cursor: pointer; }
+.map-node.unknown { stroke: #cf222e; stroke-width: 2.5; }
+.map-node:hover, .map-node:focus { stroke: #1f2328; stroke-width: 2.5; outline: none; }
+.map-label { font-size: 12px; fill: currentColor; opacity: .8; }
