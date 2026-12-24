@@ -437,8 +437,15 @@ def _sha256(path: str) -> str:
 
 def _audit(path: str | None, record: dict) -> None:
     if path:
-        with open(path, "a", encoding="utf-8") as handle:
-            handle.write(json.dumps({"time": utc_now(), **record}) + "\n")
+        from shared import audit_chain
+        audit_chain.append(path, {"timestamp": utc_now(), **record})
+
+
+def _sha(path: str | None) -> str | None:
+    if not path:
+        return None
+    from shared.audit_chain import file_sha256
+    return file_sha256(path)
 
 
 def parse_args(argv=None) -> argparse.Namespace:
@@ -503,7 +510,9 @@ def main(argv=None) -> int:
         Path(args.markdown).write_text(head + "\n" + note + rest, encoding="utf-8")
         _audit(args.audit_log, {"event": "capture_analysis", "ticket": args.ticket, "operator": operator,
                                 "file": name, "sha256": sha, "bytes": size, "packets": stats["packets"],
-                                "devices": len(devices), "findings": len(findings)})
+                                "devices": len(devices), "findings": len(findings),
+                                "result_sha256": {"findings": _sha(args.jsonl), "devices": _sha(args.devices_json),
+                                                  "report": _sha(args.markdown)}})
         log.info("Done: %d devices, %d findings (%d above INFO)", len(devices), len(findings),
                  sum(f.severity != "INFO" for f in findings))
         return 0

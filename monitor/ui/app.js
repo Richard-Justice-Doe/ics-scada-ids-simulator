@@ -1427,6 +1427,36 @@
     return card;
   }
 
+  // ------------------------------------------------------------ audit log
+  async function verifyAudit() {
+    const box = $("audit-result");
+    box.replaceChildren(el("p", { class: "muted", text: "Checking…" }));
+    let v;
+    try {
+      v = await api("/api/audit/verify");
+    } catch (ex) {
+      box.replaceChildren(el("p", { class: "form-error", text: ex.message }));
+      return;
+    }
+    if (!v.enabled || v.missing) {
+      box.replaceChildren(el("p", { class: "muted", text: "No audit log yet: it starts with the first scan." }));
+      return;
+    }
+    const head = v.ok
+      ? el("p", {}, el("span", { class: "fix-badge fix-ok", text: "Chain intact" }),
+        document.createTextNode(` ${v.chained} chained entr${v.chained === 1 ? "y" : "ies"}`
+          + (v.unchained ? `, plus ${v.unchained} older entr${v.unchained === 1 ? "y" : "ies"} from before chaining` : "") + "."))
+      : el("p", {}, el("span", { class: "fix-badge fix-bad", text: "Chain broken" }),
+        document.createTextNode(` ${v.problems.length} problem(s): the log was changed after it was written.`));
+    const items = [head];
+    if (v.last_hash) {
+      items.push(el("p", { class: "field-help" }, document.createTextNode(`Latest hash (${localTime(v.last_time)}): `),
+        el("code", { class: "mono", text: v.last_hash })));
+    }
+    if (!v.ok) items.push(el("ul", {}, ...v.problems.map((p) => el("li", { text: `Line ${p.line}: ${p.problem}` }))));
+    box.replaceChildren(...items);
+  }
+
   // ------------------------------------------------------------ presets
   // Built-in presets fill in what to look for / how thorough / options; your own are kept in this browser.
   const BUILTIN_PRESETS = [
@@ -2092,6 +2122,7 @@
     $("report-btn").addEventListener("click", writeReport);
     for (const id of ["weekly-on", "weekly-day", "weekly-at"]) $(id).addEventListener("change", saveWeekly);
     $("preset-save").addEventListener("click", savePreset);
+    $("audit-verify").addEventListener("click", verifyAudit);
     $("notify-btn").addEventListener("click", enableNotify);
     renderPresets();
     renderNotifyState();

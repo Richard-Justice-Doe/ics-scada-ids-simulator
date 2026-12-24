@@ -26,6 +26,7 @@ from collections import Counter
 from pathlib import Path
 
 from scanner import cve_feed
+from shared import audit_chain
 from scanner.assess import assess, describe
 from scanner.discover import PROFILES, discover
 from scanner.fingerprint import mac_vendor
@@ -88,10 +89,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def _audit(path: str, event: dict) -> None:
-    out = Path(path)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    with out.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps({"timestamp": utc_now(), **event}) + "\n")
+    """Hash-chained audit entry (shared/audit_chain.py): later edits to the log are detectable."""
+    audit_chain.append(path, {"timestamp": utc_now(), **event})
 
 
 def _operator(explicit: str | None) -> str:
@@ -205,6 +204,9 @@ def main(argv: list[str] | None = None) -> int:
     md.write_text(render_markdown(findings, str(scope), meta, devices), encoding="utf-8")
 
     _audit(args.audit_log, {"event": "scan_end", **meta, "scope": str(scope),
+                            "sha256": {name: audit_chain.file_sha256(path) for name, path in
+                                       (("findings", args.jsonl), ("devices", args.devices_json),
+                                        ("report", args.markdown))},
                             "hosts": len(hosts), "findings": len(findings),
                             "by_severity": dict(Counter(f.severity for f in findings)),
                             "duration_s": round(time.monotonic() - started, 1)})

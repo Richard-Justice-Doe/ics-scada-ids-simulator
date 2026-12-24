@@ -424,6 +424,18 @@
           <div id="findings"></div>
         </div>
 
+        <div class="card" id="audit-card">
+          <h2>Audit log</h2>
+          <p class="muted">Every scan, capture analysis, schedule change, fix mark and report is written to a hash-chained
+            audit log: changing or deleting any past entry breaks the chain. For strong evidence, copy the latest hash into
+            your ticket or an email now and then.</p>
+          <div class="report-form">
+            <button type="button" class="secondary" id="audit-verify">Verify audit log</button>
+            <a class="button secondary" href="/api/audit/log" download>Download audit log</a>
+          </div>
+          <div id="audit-result"></div>
+        </div>
+
         <div class="card">
           <h2>Previous scans</h2>
           <div class="table-wrap">

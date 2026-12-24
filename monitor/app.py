@@ -46,11 +46,13 @@ from werkzeug.security import check_password_hash, generate_password_hash
 
 try:  # sensor image: shared/ is on PYTHONPATH
     from device_inventory import finished_scans, network_devices, summarize_devices
+    import audit_chain
     from fix_status import fix_status
     from fix_status import summary as fix_summary
     from site_memory import MemoryError_, SiteMemory
 except ImportError:  # console image: shared/ is a package under /app
     from shared.device_inventory import finished_scans, network_devices, summarize_devices
+    from shared import audit_chain
     from shared.fix_status import fix_status
     from shared.fix_status import summary as fix_summary
     from shared.site_memory import MemoryError_, SiteMemory
@@ -384,6 +386,34 @@ def create_app(
                                             note=str(body.get("note", "")), author=current_user())
         return jsonify(record), 201
 
+    # ------------------------------------------------------------- audit log
+    def audit_path() -> Path | None:
+        if scan_manager is not None:
+            return Path(scan_manager.output_dir) / "audit.jsonl"
+        return Path(memory_dir) / "audit.jsonl" if memory_dir else None
+
+    def audit(event: dict) -> None:
+        path = audit_path()
+        if path is not None:
+            try:
+                audit_chain.append(path, event)
+            except OSError:
+                pass
+
+    @app.get("/api/audit/verify")
+    def api_audit_verify():
+        path = audit_path()
+        if path is None:
+            return jsonify({"enabled": False})
+        return jsonify({"enabled": True, **audit_chain.verify(path)})
+
+    @app.get("/api/audit/log")
+    def api_audit_log():
+        path = audit_path()
+        if path is None or not path.exists():
+            return error("No audit log yet.", 404)
+        return send_file(path, mimetype="application/x-ndjson", as_attachment=True, download_name="audit.jsonl")
+
     # ---------------------------------------------------------- fix tracking
     def all_scans_dir():
         return scans_dir or (str(scan_manager.output_dir) if scan_manager else None)
@@ -402,6 +432,8 @@ def create_app(
             host=str(body.get("host", "")), port=body.get("port"), title=str(body.get("title", "")),
             status=str(body.get("status", "")), note=str(body.get("note", "")), author=current_user(),
             scan_id=str(body.get("scan_id", "")), severity=str(body.get("severity", "")))
+        audit({"event": "finding_marked", "status": record["status"], "host": record["host"], "port": record["port"],
+               "title": record["title"], "note": record["note"], "operator": record["author"]})
         return jsonify(record), 201
 
     # ------------------------------------------------- scheduled scans
@@ -645,6 +677,10 @@ def create_app(
             reports_dir.mkdir(parents=True, exist_ok=True)
             (reports_dir / f"{report_id}.md").write_text(report_mod.render_markdown(facts, summary), encoding="utf-8")
             (reports_dir / f"{report_id}.html").write_text(report_mod.render_html(facts, summary), encoding="utf-8")
+            audit({"event": "report_written", "report": report_id, "days": days,
+                   "operator": report_job.get("author"),
+                   "sha256": {"md": audit_chain.file_sha256(reports_dir / f"{report_id}.md"),
+                              "html": audit_chain.file_sha256(reports_dir / f"{report_id}.html")}})
             (reports_dir / f"{report_id}.json").write_text(json.dumps(
                 {"id": report_id, "days": days, "generated": facts["generated"], "by": summary.get("by"),
                  "ai_withheld": summary.get("ai_withheld"), "ai_error": summary.get("ai_error"),

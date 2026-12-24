@@ -32,6 +32,11 @@ import urllib.request
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
+try:
+    from audit_chain import append as audit_append
+except ImportError:
+    from shared.audit_chain import append as audit_append
+
 log = logging.getLogger("ics.scheduler")
 
 EVERY = ("hourly", "daily", "weekly")
@@ -428,10 +433,9 @@ class Scheduler:
 
     def _audit(self, event: str, s: dict, operator: str) -> None:
         try:
-            with open(self.manager.output_dir / "audit.jsonl", "a", encoding="utf-8") as handle:
-                handle.write(json.dumps({"timestamp": _utc_now(), "event": event, "schedule": s["id"],
-                                         "name": s["name"], "scope": s["scope"], "ticket": s["ticket"],
-                                         "until": s["until"], "operator": operator}) + "\n")
+            audit_append(self.manager.output_dir / "audit.jsonl",
+                         {"event": event, "schedule": s["id"], "name": s["name"], "scope": s["scope"],
+                          "ticket": s["ticket"], "until": s["until"], "operator": operator})
         except OSError:
             pass
 
@@ -552,9 +556,8 @@ class Scheduler:
             tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
             os.replace(tmp, self.settings_path)
         try:
-            with open(self.manager.output_dir / "audit.jsonl", "a", encoding="utf-8") as handle:
-                handle.write(json.dumps({"timestamp": _utc_now(), "event": "maintenance_windows_set",
-                                         "windows": clean, "operator": operator}) + "\n")
+            audit_append(self.manager.output_dir / "audit.jsonl",
+                         {"event": "maintenance_windows_set", "windows": clean, "operator": operator})
         except OSError:
             pass
         return clean
